@@ -892,7 +892,7 @@ static id<MTLRenderPipelineState> copyPipeline(FGPipelines *p, MTLPixelFormat fo
 // Game frames and made frames, each in a texture of ours: waiting to be shown (see showSlot), and the newest game
 // frame kept as the next frame's "previous" (it was copied a second time for that before: one whole-picture copy
 // less per frame).
-enum { kSlots = 9 };  // (two made frames per game frame keep more waiting at once)
+enum { kSlots = 12 };  // (enough headroom for variable GPU latency and triple mode without exhausting slots)
 
 @interface FGFrames : NSObject {
   @public
@@ -1451,9 +1451,41 @@ typedef struct {
     // when it was last measured without them, how long until the next look, and what the last look found.
     double fastEnough, lastProbe, probeEvery;
     int probing, fastSeen;
+    int lowShownStreak;  // consecutive borderline shown-share windows (prevents a single transient dip from triggering a 20 s pause)
     double lastFrame;  // when the game's last frame came: a long gap is a hitch, not the game's frame rate
+    _Atomic uint32_t epoch;  // bumped on phase/window resets so stale callbacks from before a hitch are ignored
     _Atomic int shown, lost, errors;                  // made frames, reported from other threads
 } FGGovernor;
+
+// Hitch-resilient sliding-window p87 estimator for GPU/copy completion times (microseconds).
+// Ignores 1-2 isolated shader-compile / streaming spikes while adapting within 3 frames to sustained load changes.
+typedef struct {
+    long long ring[16];
+    int count, next, cap;
+    long long value;
+} FGReadyEst;
+
+static long long fgReadyUpdate(FGReadyEst *e, long long sample) {
+    if (sample < 0) sample = 0;
+    int cap = e->cap > 0 && e->cap <= 16 ? e->cap : 16;
+    if (e->count >= 4 && e->value > 0 && sample > e->value * 3 && sample > 80000)
+        sample = MAX(e->value * 2, 80000);
+    e->ring[e->next] = sample;
+    e->next = (e->next + 1) % cap;
+    if (e->count < cap) e->count++;
+    long long sorted[16];
+    int n = e->count;
+    for (int i = 0; i < n; i++) sorted[i] = e->ring[i];
+    for (int i = 1; i < n; i++) {
+        long long v = sorted[i];
+        int j = i - 1;
+        while (j >= 0 && sorted[j] > v) { sorted[j + 1] = sorted[j]; j--; }
+        sorted[j + 1] = v;
+    }
+    int drop = cap >= 12 ? (n >= 12 ? 2 : (n >= 5 ? 1 : 0)) : (n >= 5 ? 1 : 0);
+    e->value = sorted[n - 1 - drop];
+    return e->value;
+}
 
 static const double kGovBaselineSeconds = 1.0, kGovWindowSeconds = 2.0, kGovCheckSeconds = 1.0, kGovSlower = 1.25,
                     kGovFirstRest = 20.0, kGovLongestRest = 160.0, kGovForgiveAfter = 60.0,
@@ -1463,12 +1495,14 @@ static const double kGovBaselineSeconds = 1.0, kGovWindowSeconds = 2.0, kGovChec
                     // So a second without them is measured 10 seconds after they start, then after 20 more, 40... while
                     // they are found worth it.
                     kGovProbeFirst = 10.0, kGovProbeLongest = 160.0;
-static const int kGovMinShownPercent = 60, kGovMinJudged = 10;
+static const int kGovMinShownPercent = 60, kGovSevereShownPercent = 35, kGovMinJudged = 10;
 
 static void fgGovernorEnter(FGGovernor *g, FGGPhase phase, double now) {
+    if (phase != g->phase) g->lowShownStreak = 0;
     g->phase = phase;
     g->phaseStart = g->windowStart = now;
     g->windowFrames = 0;
+    atomic_fetch_add(&g->epoch, 1);
     atomic_store(&g->shown, 0);
     atomic_store(&g->lost, 0);
 }
@@ -1480,7 +1514,11 @@ static void fgGovernorStart(FGGovernor *g, double now) {
     fgGovernorEnter(g, FGG_BASELINE, now);
 }
 
-static void fgGovernorMade(FGGovernor *g, BOOL shown) { atomic_fetch_add(shown ? &g->shown : &g->lost, 1); }
+static void fgGovernorMadeEpoch(FGGovernor *g, uint32_t epoch, BOOL shown) {
+    if (atomic_load(&g->epoch) != epoch) return;
+    atomic_fetch_add(shown ? &g->shown : &g->lost, 1);
+}
+static void fgGovernorMade(FGGovernor *g, BOOL shown) { fgGovernorMadeEpoch(g, atomic_load(&g->epoch), shown); }
 static void fgGovernorError(FGGovernor *g) { atomic_fetch_add(&g->errors, 1); }
 
 // Made frames again at once, in another way (two per game frame, the game held at `baseline` seconds a frame).
@@ -1500,10 +1538,14 @@ static FGGEvent fgGovernorRest(FGGovernor *g, FGGEvent why, double now) {
 static FGGEvent fgGovernorFrame(FGGovernor *g, double now, BOOL *generate) {
     // A stall (a level loading, shaders compiling, the window in the background) is not the game's frame rate: counted
     // into a window it read as "slower with made frames" and rested generation for 20 s, then 40, 80, 160. The window
-    // it falls in starts again after it.
-    if (g->lastFrame > 0 && now - g->lastFrame > 0.25 && g->phase != FGG_REST) {
+    // it falls in starts again after it (including 120-250 ms shader/streaming hitches well above normal frame time).
+    double dt = g->lastFrame > 0 ? now - g->lastFrame : 0;
+    BOOL hitch = dt > 0.25 || (g->baseline > 0 && dt > MAX(0.12, 4.0 * g->baseline));
+    if (hitch && g->phase != FGG_REST) {
         g->windowStart = now;
         g->windowFrames = 0;
+        g->lowShownStreak = 0;
+        atomic_fetch_add(&g->epoch, 1);
         atomic_store(&g->shown, 0);
         atomic_store(&g->lost, 0);
     }
@@ -1528,7 +1570,11 @@ static FGGEvent fgGovernorFrame(FGGovernor *g, double now, BOOL *generate) {
                 int shown = atomic_load(&g->shown), lost = atomic_load(&g->lost);
                 g->withInterval = interval;
                 g->shownShare = shown + lost > 0 ? 100 * shown / (shown + lost) : 100;
-                if (shown + lost >= kGovMinJudged && g->shownShare < kGovMinShownPercent)
+                BOOL lowShown = shown + lost >= kGovMinJudged && g->shownShare < kGovMinShownPercent;
+                BOOL severeLoss = lowShown && g->shownShare < kGovSevereShownPercent;
+                if (lowShown) g->lowShownStreak++;
+                else g->lowShownStreak = 0;
+                if (severeLoss || g->lowShownStreak >= 2)
                     event = fgGovernorRest(g, FGG_PAUSED_LOST, now);
                 else if (interval > g->baseline * kGovSlower)
                     fgGovernorEnter(g, FGG_CHECK, now);
@@ -1676,6 +1722,42 @@ __attribute__((visibility("default"))) int AlloyFG_GovernorForTest(void) {
     }
     printf("loading screen at 15 fps, then 55 fps alone and 40 with: paused at %.0f s (expect within 15)\n", slowerAt);
     if (slowerAt < 0 || slowerAt > 15) failures++;
+    // 7. Periodic 150 ms shader hitches & a single transient 55% window do not trigger a 20 s pause, while sustained 55% does.
+    fgGovernorStart(&g, 0);
+    t = 0;
+    BOOL hitchPaused = NO;
+    for (int i = 0; i < 600; i++) {
+        FGGEvent e = fgGovernorFrame(&g, t, &generate);
+        if (e >= FGG_PAUSED_SLOWER) hitchPaused = YES;
+        if (generate) {
+            BOOL dip = (t >= 8.0 && t < 10.0) && (i % 2 == 1);  // single 2 s window around ~50% shown
+            fgGovernorMade(&g, !dip);
+        }
+        t += (i > 60 && i % 90 == 0) ? 0.15 : 1 / 24.0;
+    }
+    printf("24 fps with 150 ms hitches and one 2 s dip: paused %s (expect no), phase %d\n", hitchPaused ? "yes" : "no", g.phase);
+    if (hitchPaused || g.phase != FGG_ON) failures++;
+    fgGovernorStart(&g, 0);
+    why = FGG_NOTHING;
+    for (int i = 0; i < 300 && why == FGG_NOTHING; i++) {
+        FGGEvent e = fgGovernorFrame(&g, i / 24.0, &generate);
+        if (e >= FGG_PAUSED_SLOWER) why = e;
+        if (generate) fgGovernorMade(&g, (i % 20) < 11);  // sustained 55% shown across consecutive windows
+    }
+    printf("sustained 55%% shown across consecutive windows: pause reason %d (expect %d)\n", why, FGG_PAUSED_LOST);
+    if (why != FGG_PAUSED_LOST) failures++;
+    // 8. Completion-time p87 estimator ignores isolated 180 ms hitches, adapts in 3 frames to sustained load, and recovers quickly.
+    FGReadyEst est = {.cap = 16};
+    for (int i = 0; i < 16; i++) fgReadyUpdate(&est, 35000);
+    fgReadyUpdate(&est, 180000);
+    long long after1 = fgReadyUpdate(&est, 180000);
+    long long afterSustained = 0;
+    for (int i = 0; i < 3; i++) afterSustained = fgReadyUpdate(&est, 55000);
+    long long afterDrop = 0;
+    for (int i = 0; i < 16; i++) afterDrop = fgReadyUpdate(&est, 28000);
+    printf("ready p87 estimator: after 2x 180 ms hitch = %.1f ms (expect 35), after 3x 55 ms = %.1f ms (expect 55), after drop = %.1f ms (expect 28)\n",
+           after1 / 1000.0, afterSustained / 1000.0, afterDrop / 1000.0);
+    if (after1 > 40000 || afterSustained < 50000 || afterDrop > 30000) failures++;
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures;
 }
@@ -1683,11 +1765,14 @@ __attribute__((visibility("default"))) int AlloyFG_GovernorForTest(void) {
 @interface FGLayerState : NSObject {
   @public
     FGGovernor governor;
+    os_unfair_lock estLock;
+    FGReadyEst readyEst;
+    FGReadyEst readyRealEst;
     _Atomic int queued;  // frames handed to our thread and not yet encoded there
     _Atomic long long readyMicros;
     _Atomic long long readyRealMicros;
     _Atomic long long lastRealContentMicros;  // the content time of the last game frame presented on our layer
-    _Atomic long long lastRealCallMicros;  // and when it was presented  // low delay: the same for the game frame's copy alone  // how long after the game presents a frame our work on it is done: a slowly falling peak
+    _Atomic long long lastRealCallMicros;  // and when it was presented
 }
 @property(nonatomic) FGFrames *frames;
 @property(nonatomic) CFTimeInterval lastPresent, interval;  // seconds; interval is a running average
@@ -1718,6 +1803,7 @@ __attribute__((visibility("default"))) int AlloyFG_GovernorForTest(void) {
 @property(nonatomic) CFTimeInterval unwantedSince;
 @property(nonatomic) CFTimeInterval lastContent;  // when the game presented the last frame our thread encoded
 @property(nonatomic) CFTimeInterval lastShowReal;  // when that frame was to be shown
+@property(nonatomic) CFTimeInterval smoothDelay;  // smoothed pacing delay to avoid refresh-boundary chatter
 // Two made frames per game frame, the game held at a third of the display's rate (see "Three for one").
 @property(nonatomic) BOOL triple, pairFailed;
 @property(nonatomic) CFTimeInterval paceNext, pairRetryAt, pairRetryAfter;
@@ -1860,9 +1946,10 @@ static dispatch_queue_t presenterQueue(void) {
 // themselves, it crept: presented earlier, a picture still came at its refresh and the lag looked longer.)
 static _Atomic long long showLagMicros;
 
-// How long our copy of a picture into a drawable has recently taken at most, from taking the drawable to the copy done
-// on the GPU (microseconds): a slowly falling peak.
+// How long our copy of a picture into a drawable has recently taken (microseconds): hitch-resilient sliding window.
 static _Atomic long long copyMicros;
+static os_unfair_lock copyEstLock = OS_UNFAIR_LOCK_INIT;
+static FGReadyEst copyEst = {.cap = 8};
 
 // `target`: when it is to reach the screen; 0: presented as soon as it can be, not measured. `check`, if any, runs just
 // before the present and can call it off (NO).
@@ -1895,7 +1982,7 @@ static _Atomic long long lastPresentedMicros;
 
 // `madeFor`: the layer state of a made frame, told whether it was shown. `asked`: when it was encoded (on our layer; 0
 // for the game's).
-static void countShown(id<MTLDrawable> drawable, FGLayerState *madeFor, CFTimeInterval asked, CFTimeInterval content) {
+static void countShown(id<MTLDrawable> drawable, FGLayerState *madeFor, uint32_t govEpoch, CFTimeInterval asked, CFTimeInterval content) {
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
         if (asked > 0) {
             int kind = madeFor != nil ? 0 : 1;
@@ -1931,7 +2018,7 @@ static void countShown(id<MTLDrawable> drawable, FGLayerState *madeFor, CFTimeIn
         BOOL shown = d.presentedTime > 0;
         if (shown) atomic_store(&presentTimesWork, true);
         atomic_fetch_add(shown ? &stats.shownFrames : &stats.droppedFrames, 1);
-        if (madeFor != nil) fgGovernorMade(&madeFor->governor, shown || !atomic_load(&presentTimesWork));
+        if (madeFor != nil) fgGovernorMadeEpoch(&madeFor->governor, govEpoch, shown || !atomic_load(&presentTimesWork));
         if (madeFor != nil && !shown) atomic_fetch_add(&stats.droppedMade, 1);
     }];
 }
@@ -2057,6 +2144,9 @@ static FGLayerState *layerStateForFrame(CAMetalLayer *layer, int mode, CFTimeInt
     FGLayerState *state = objc_getAssociatedObject(layer, &kStateKey);
     if (state == nil) {
         state = [FGLayerState new];
+        state->estLock = OS_UNFAIR_LOCK_INIT;
+        state->readyEst.cap = 16;
+        state->readyRealEst.cap = 16;
         fgGovernorStart(&state->governor, now);
         objc_setAssociatedObject(layer, &kStateKey, state, OBJC_ASSOCIATION_RETAIN);
     }
@@ -2389,7 +2479,7 @@ static int takeSlot(FGFrames *f, int keep) {
 // A made frame that would come late is left out: right behind it comes a game frame, and two pictures in one refresh
 // would drop one.
 static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot, CFTimeInterval target, BOOL made,
-                     CFTimeInterval content) {
+                     CFTimeInterval content, uint32_t govEpoch) {
     static FGTimer *timer;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ timer = [[FGTimer alloc] initWithName:@"Alloy frame generation: readying frames"]; });
@@ -2398,23 +2488,29 @@ static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot,
     CFTimeInterval ready = atomic_load(&copyMicros) / 1e6 + 0.0015;
     void (^lost)(_Atomic unsigned long long *) = ^(_Atomic unsigned long long *why) {
         atomic_store(&f->slotBusy[slot], false);
-        if (made) { atomic_fetch_add(why, 1); fgGovernorMade(&state->governor, NO); }
+        if (made) { atomic_fetch_add(why, 1); fgGovernorMadeEpoch(&state->governor, govEpoch, NO); }
     };
     [timer at:(target > 0 ? target - lead - ready : 0) run:^{
         CAMetalLayer *own = state.ownLayer;
         CFTimeInterval asked = CACurrentMediaTime();
+        long long contentMicros = (long long)(content * 1e6);
+        // Never block the timer thread on nextDrawable or waste a GPU copy for a made frame that is already late
+        // or superseded by a newer game frame.
+        if (made) {
+            if (atomic_load(&state->lastRealContentMicros) >= contentMicros) { lost(&stats.lostOutOfOrder); return; }
+            if (target > 0 && asked > target - lead + 0.25 * refresh) { lost(&stats.lostAfterWaiting); return; }
+        }
         id<CAMetalDrawable> drawable = own != nil ? [own nextDrawable] : nil;
         CFTimeInterval got = CACurrentMediaTime();
         atomic_fetch_add(&stats.drawableWaitMicros, (unsigned long long)((got - asked) * 1e6));
         if (drawable == nil) { lost(&stats.lostNoDrawable); return; }
-        if (made && got > target - lead + 0.2 * refresh) { lost(&stats.lostAfterWaiting); return; }
+        if (made && target > 0 && got > target - lead + 0.25 * refresh) { lost(&stats.lostAfterWaiting); return; }
         id<MTLCommandBuffer> cb = [p.showQueue commandBuffer];
         cb.label = made ? @"Alloy frame generation: showing a made frame" : @"Alloy frame generation: showing a game frame";
         encodeCopy(p, cb, f.slots[slot], drawable.texture);
-        countShown(drawable, made ? state : nil, got, content);
+        countShown(drawable, made ? state : nil, govEpoch, got, content);
         // Never a picture older than one already sent: a made frame whose game frame after it has been presented
         // would take the motion back (pictures out of order: motion jumped back and forth).
-        long long contentMicros = (long long)(content * 1e6);
         BOOL (^check)(void) = ^BOOL {
             if (!made) {
                 atomic_store(&state->lastRealCallMicros, (long long)(CACurrentMediaTime() * 1e6));
@@ -2424,21 +2520,24 @@ static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot,
             }
             if (atomic_load(&state->lastRealContentMicros) < contentMicros) return YES;
             atomic_fetch_add(&stats.lostOutOfOrder, 1);
-            fgGovernorMade(&state->governor, NO);
+            fgGovernorMadeEpoch(&state->governor, govEpoch, NO);
             return NO;
         };
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             atomic_store(&f->slotBusy[slot], false);
             checkOurs(done, state);
             CFTimeInterval now = CACurrentMediaTime();
-            long long need = (long long)((now - got) * 1e6), was = atomic_load(&copyMicros);
-            atomic_store(&copyMicros, need > was ? need : was - (was - need) / 64);
+            long long need = (long long)((now - got) * 1e6);
+            os_unfair_lock_lock(&copyEstLock);
+            long long est = fgReadyUpdate(&copyEst, need);
+            os_unfair_lock_unlock(&copyEstLock);
+            atomic_store(&copyMicros, est);
             if (done.error != nil) return;
             // A present up to a third of a refresh after its time still lands on its refresh: `lead` has half a
             // refresh to spare.
             if (target <= 0) showAt(drawable, now, 0, check);
             else if (now < target - lead + 0.33 * refresh) showAt(drawable, MAX(target - lead, now), target, check);
-            else if (made) { atomic_fetch_add(&stats.lostAfterWaiting, 1); fgGovernorMade(&state->governor, NO); }
+            else if (made) { atomic_fetch_add(&stats.lostAfterWaiting, 1); fgGovernorMadeEpoch(&state->governor, govEpoch, NO); }
             else showAt(drawable, now, 0, check);
             long long late = (long long)((now - (target - lead)) * 1e6), worst = atomic_load(&stats.latestCopyMicros);
             if (target > 0) while (late > worst && !atomic_compare_exchange_weak(&stats.latestCopyMicros, &worst, late)) {}
@@ -2460,7 +2559,8 @@ static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot,
 // each game frame shown as soon as the game's drawing is done, as without made frames, and the made frame after it,
 // predicted from this frame's motion: no waiting for the next frame, at the price of wrong guesses where motion turns.
 static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable> drawable, id<MTLEvent> event,
-                        uint64_t value, BOOL wanted, BOOL behind, CFTimeInterval half, CFTimeInterval content, int want) {
+                        uint64_t value, BOOL wanted, BOOL behind, CFTimeInterval half, CFTimeInterval content, int want,
+                        uint32_t govEpoch) {
     id<MTLCommandBuffer> (^buffer)(NSString *) = ^id<MTLCommandBuffer>(NSString *label) {
         id<MTLCommandBuffer> cb = [p.queue commandBuffer];
         cb.label = label;
@@ -2509,10 +2609,13 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
             [first addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 (void)drawable;  // the game's drawable stays with us until our work has read it
                 CFTimeInterval now = CACurrentMediaTime();
-                long long need = (long long)((now - content) * 1e6), was = atomic_load(&state->readyRealMicros);
-                atomic_store(&state->readyRealMicros, need > was ? need : was - (was - need) / 64);
+                long long need = (long long)((now - content) * 1e6);
+                os_unfair_lock_lock(&state->estLock);
+                long long est = fgReadyUpdate(&state->readyRealEst, need);
+                os_unfair_lock_unlock(&state->estLock);
+                atomic_store(&state->readyRealMicros, est);
                 if (done.error != nil) { atomic_store(&f->slotBusy[realSlot], false); checkOurs(done, state); return; }
-                showSlot(p, state, f, realSlot, 0, NO, content);
+                showSlot(p, state, f, realSlot, 0, NO, content, govEpoch);
             }];
             [first commit];
         }
@@ -2529,8 +2632,13 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
     } else {
         // (Two made frames: the first comes two thirds of a game frame before its game frame, not half.)
         CFTimeInterval before = want == 2 ? half * 4.0 / 3.0 : half;
-        CFTimeInterval delay = atomic_load(&state->readyMicros) / 1e6 + copying + lead + before + refresh;
-        delay = MIN(MAX(delay, before + refresh), 0.3);
+        CFTimeInterval rawDelay = atomic_load(&state->readyMicros) / 1e6 + copying + lead + before + refresh;
+        rawDelay = MIN(MAX(rawDelay, before + refresh), 0.3);
+        // Step up immediately if GPU load rises, but ease down gently so showReal doesn't chatter across refresh boundaries.
+        CFTimeInterval delay = state.smoothDelay;
+        if (delay <= 0 || rawDelay > delay) delay = rawDelay;
+        else delay = MAX(rawDelay, delay - 0.25 * refresh);
+        state.smoothDelay = delay;
         CFTimeInterval lastShowReal = state.lastShowReal;
         showReal = onRefresh(content + delay);
         // A steady game keeps its beat: the same number of refreshes after the last game frame as the game took, while
@@ -2546,12 +2654,16 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
         state.lastShowReal = showReal;
         if (generate && grid > 0 && lastShowReal > 0) {
             // Each on the refresh nearest its share of the way that is neither game frame's nor the other's.
+            // Phase matches the actual display fraction between lastShowReal and showReal so 2:3 pulldown (e.g.
+            // 20-24 fps on 60 Hz) and beat snaps produce constant-velocity motion without micro-judder.
+            CFTimeInterval displaySpan = showReal - lastShowReal;
             for (int k = 0; k < want; k++) {
-                CFTimeInterval at = onRefresh(lastShowReal + (k + 1.0) / (want + 1.0) * (showReal - lastShowReal));
+                CFTimeInterval at = onRefresh(lastShowReal + (k + 1.0) / (want + 1.0) * displaySpan);
                 if (at < lastShowReal + 0.5 * refresh || at > showReal - 0.5 * refresh) continue;
                 if (m.n > 0 && at < m.show[m.n - 1] + 0.5 * refresh) continue;
                 m.show[m.n] = at;
-                m.phase[m.n++] = (float)MIN(MAX((at - delay - lastContent) / interval, want == 2 ? 0.1 : 0.2), want == 2 ? 0.9 : 0.8);
+                double rawPhase = displaySpan > 0.001 ? (at - lastShowReal) / displaySpan : 0.5;
+                m.phase[m.n++] = (float)MIN(MAX(rawPhase, want == 2 ? 0.1 : 0.2), want == 2 ? 0.9 : 0.8);
             }
         } else if (generate) {
             m.show[0] = showReal - half;
@@ -2562,13 +2674,13 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
     // A game frame that should have had a made frame and gets none (we are behind, or no refresh is free for it)
     // counts as one lost: left uncounted, a game too heavy for made frames kept a third of them, unevenly.
     // (Not a frame deliberately left out after a long gap: a loading screen at 5 fps read as "0% reached the screen".)
-    if (wanted && show && f.hasHistory && m.n == 0 && lastContent > 0 && content - lastContent < 0.2) fgGovernorMade(&state->governor, NO);
+    if (wanted && show && f.hasHistory && m.n == 0 && lastContent > 0 && content - lastContent < 0.2) fgGovernorMadeEpoch(&state->governor, govEpoch, NO);
     // Made frames only while a picture texture is left over for the next game frame.
     int planned = m.n;
     m.n = 0;
     for (int k = 0; k < planned; k++) {
         int slot = takeSlot(f, 1);
-        if (slot < 0) { atomic_fetch_add(&stats.lostNoDrawable, 1); fgGovernorMade(&state->governor, NO); continue; }
+        if (slot < 0) { atomic_fetch_add(&stats.lostNoDrawable, 1); fgGovernorMadeEpoch(&state->governor, govEpoch, NO); continue; }
         m.slot[m.n] = slot;
         m.show[m.n] = m.show[k];
         m.phase[m.n] = m.phase[k];
@@ -2631,21 +2743,25 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
             shift = shown - showReal;
         }
         for (int k = 0; k < m.n; k++) {
-            if (ok) showSlot(p, state, f, m.slot[k], m.show[k] + shift, YES, m.content[k]);
+            if (ok) showSlot(p, state, f, m.slot[k], m.show[k] + shift, YES, m.content[k], govEpoch);
             else { atomic_store(&f->slotBusy[m.slot[k]], false); atomic_fetch_add(&stats.lostError, 1); }
         }
         if (!low && show && realSlot >= 0) {
-            if (ok) showSlot(p, state, f, realSlot, showReal, NO, content);
+            if (ok) showSlot(p, state, f, realSlot, showReal, NO, content, govEpoch);
             else atomic_store(&f->slotBusy[realSlot], false);
         }
         if (done.GPUEndTime > done.GPUStartTime) {
             atomic_fetch_add(&stats.gpuMicros, (unsigned long long)((done.GPUEndTime - done.GPUStartTime) * 1e6));
             atomic_fetch_add(&stats.gpuSamples, 1);
         }
-        // How long our work took to be ready after the game presented: what the delay is made of.
+        // How long our work took to be ready after the game presented: hitch-resilient p87 so isolated shader
+        // compiles or streaming hitches don't spike delay, exhaust slots, or trigger false governor pauses.
         CFTimeInterval now = CACurrentMediaTime();
-        long long need = (long long)((now - content) * 1e6), was = atomic_load(&state->readyMicros);
-        atomic_store(&state->readyMicros, need > was ? need : was - (was - need) / 64);
+        long long need = (long long)((now - content) * 1e6);
+        os_unfair_lock_lock(&state->estLock);
+        long long est = fgReadyUpdate(&state->readyEst, need);
+        os_unfair_lock_unlock(&state->estLock);
+        atomic_store(&state->readyMicros, est);
     }];
     [ours commit];
 }
@@ -2670,11 +2786,12 @@ static void handleFrame(FGPipelines *p, FGLayerState *state, CAMetalLayer *layer
     half = MIN(MAX(half, refreshInterval * 0.9), 0.1);
     CFTimeInterval content = CACurrentMediaTime();
     int want = state.triple ? 2 : 1;
+    uint32_t govEpoch = atomic_load(&state->governor.epoch);
     atomic_fetch_add(&state->queued, 1);
     dispatch_async(presenterQueue(), ^{
         @autoreleasepool {
             BOOL behind = atomic_fetch_sub(&state->queued, 1) > 1;
-            encodeFrame(p, state, drawable, event, value, wanted, behind, half, content, want);
+            encodeFrame(p, state, drawable, event, value, wanted, behind, half, content, want, govEpoch);
         }
     });
 }
@@ -2744,7 +2861,7 @@ static void presentBody(Originals *o, id cb, id drawableObj, int mode, CFTimeInt
         checkGames(done);
         maxInto(&stats.gameGPUMicros, (long long)((CACurrentMediaTime() - called) * 1e6));
     }];
-    if (state.ownLayer == nil || !state.ownAttached) countShown(drawable, nil, 0, 0);  // once ours is there, its frames are the ones seen
+    if (state.ownLayer == nil || !state.ownAttached) countShown(drawable, nil, 0, 0, 0);  // once ours is there, its frames are the ones seen
     passThrough(cb, drawableObj);
     maxInto(&stats.presentCallMicros, (long long)((CACurrentMediaTime() - called) * 1e6));
     handleFrame(p, state, layer, drawable, q.event, signal, mode, value);
@@ -2815,7 +2932,7 @@ static void drawablePresentBody(id drawableObj, int mode, CFTimeInterval value) 
         }
         else {
             // The game's frame to its own layer as the game asked; ours shows it again, with the made one.
-            if (state.ownLayer == nil || !state.ownAttached) countShown(drawable, nil, 0, 0);
+            if (state.ownLayer == nil || !state.ownAttached) countShown(drawable, nil, 0, 0, 0);
             CFTimeInterval called = CACurrentMediaTime();
             passThrough();
             maxInto(&stats.presentCallMicros, (long long)((CACurrentMediaTime() - called) * 1e6));
