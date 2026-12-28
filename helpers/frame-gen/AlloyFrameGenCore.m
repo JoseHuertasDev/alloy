@@ -429,7 +429,7 @@ static NSString *const kShaderSource = @
 "}\n"
 "\n"
 "struct ChooseParams { float2 fieldUV; float2 bwdUV; float bwdScale; float zeroWeight; float step; int useBwd; float margin; float same; uint fieldW; uint fieldH; };\n"
-"struct SynthParams { float vectorScale; float errLimit; float agree; float phase; float2 fieldUV; float2 bwdUV; float bwdScale; float spread; int pinSteps; uint fieldW; uint fieldH; };\n"
+"struct SynthParams { float vectorScale; float errLimit; float agree; float phase; float2 fieldUV; float2 bwdUV; float bwdScale; float spread; int pinSteps; uint fieldW; uint fieldH; int useBwd; };\n"
 "\n"
 "inline float windowError(texture2d<half, access::sample> prev, texture2d<half, access::sample> cur,\n"
 "                         float2 pix, float2 m, float2 inv, float step) {\n"
@@ -476,12 +476,15 @@ static NSString *const kShaderSource = @
 "  float2 pix = float2(gid) + 0.5;\n"
 "  float2 fuv = pix * p.fieldUV;\n"
 "  float2 f0 = float2(fwd.sample(lin, fuv).xy);\n"
-"  float2 buv = pix * p.bwdUV;\n"
-"  float2 b0 = -float2(bwd.sample(lin, buv).xy) * p.bwdScale;\n"
 "  float2 f1 = float2(fwd.sample(near, fuv - 0.5 * f0 * p.fieldUV).xy);\n"
-"  float2 b1 = -float2(bwd.sample(near, buv + 0.5 * b0 * p.bwdUV).xy) * p.bwdScale;\n"
 "  float2 f2 = float2(fwdRaw.sample(near, fuv).xy);\n"
-"  float2 b2 = -float2(bwdRaw.sample(near, buv).xy) * p.bwdScale;\n"
+"  float2 b0 = float2(0.0), b1 = float2(0.0), b2 = float2(0.0);\n"
+"  if (p.useBwd) {\n"
+"    float2 buv = pix * p.bwdUV;\n"
+"    b0 = -float2(bwd.sample(lin, buv).xy) * p.bwdScale;\n"
+"    b1 = -float2(bwd.sample(near, buv + 0.5 * b0 * p.bwdUV).xy) * p.bwdScale;\n"
+"    b2 = -float2(bwdRaw.sample(near, buv).xy) * p.bwdScale;\n"
+"  }\n"
 "  // Forward-projected midpoint candidates (finds fast moving foreground objects that moved away from their prev blocks).\n"
 "  int2 pb = clamp(int2(gid) / 8, int2(0), int2(int(p.fieldW) - 1, int(p.fieldH) - 1));\n"
 "  uint pidx = uint(pb.y * int(p.fieldW) + pb.x);\n"
@@ -670,6 +673,16 @@ static NSString *const kShaderSource = @
 "static bool pinnedNear(texture2d<half, access::sample> pin, const device uchar *tiles, float2 pos, float2 inv) {\n"
 "  return pinTile(tiles, pin, pos) && any(pin.gather(near, pos * inv) > 0.5h);\n"
 "}\n"
+"inline float curMotionError(texture2d<half, access::sample> bwdRaw, const device uint *projCur,\n"
+"                            float2 posB, float2 m, constant SynthParams &p, int2 fsz) {\n"
+"  if (p.useBwd) {\n"
+"    float2 mCur = -float2(bwdRaw.sample(near, (posB / p.vectorScale) * p.bwdUV).xy) * p.bwdScale * p.vectorScale;\n"
+"    return length(mCur - m);\n"
+"  }\n"
+"  int2 cb = clamp(int2(posB / p.vectorScale) / 8, int2(0), fsz - 1);\n"
+"  uint pkCur = projCur[uint(cb.y * fsz.x + cb.x)];\n"
+"  return pkCur != 0u ? length(unpackMotion(pkCur) * p.vectorScale - m) : 0.0;\n"
+"}\n"
 "\n"
 "struct VOut { float4 pos [[position]]; float2 uv; };\n"
 "vertex VOut fg_vertex(uint vid [[vertex_id]]) {\n"
@@ -784,8 +797,7 @@ static NSString *const kShaderSource = @
 "          int2 pbA = clamp(int2(posA / p.vectorScale) / 8, int2(0), fsz - 1);\n"
 "          float2 mPrev = float2(fwdRaw.read(uint2(pbA)).xy) * p.vectorScale;\n"
 "          float errA = length(mPrev - m);\n"
-"          float2 mCur = -float2(bwdRaw.sample(near, (posB / p.vectorScale) * p.bwdUV).xy) * p.bwdScale * p.vectorScale;\n"
-"          float errB = length(mCur - m);\n"
+"          float errB = curMotionError(bwdRaw, projCur, posB, m, p, fsz);\n"
 "          float bias = errA - errB;\n"
 "          if (bias > 4.0 && errB < 28.0) c = mix(c, b.rgb, half(saturate((bias - 4.0) / 8.0)));\n"
 "          else if (bias < -4.0 && errA < 28.0) c = mix(c, a.rgb, half(saturate((-bias - 4.0) / 8.0)));\n"
@@ -859,8 +871,7 @@ static NSString *const kShaderSource = @
 "        int2 pbA = clamp(int2(posA / p.vectorScale) / 8, int2(0), fsz - 1);\n"
 "        float2 mPrev = float2(fwdRaw.read(uint2(pbA)).xy) * p.vectorScale;\n"
 "        float errA = length(mPrev - m);\n"
-"        float2 mCur = -float2(bwdRaw.sample(near, (posB / p.vectorScale) * p.bwdUV).xy) * p.bwdScale * p.vectorScale;\n"
-"        float errB = length(mCur - m);\n"
+"        float errB = curMotionError(bwdRaw, projCur, posB, m, p, fsz);\n"
 "        float bias = errA - errB;\n"
 "        if (bias > 4.0 && errB < 28.0) {\n"
 "          c = mix(c, b.rgb, half(saturate((bias - 4.0) / 8.0)));\n"
@@ -891,7 +902,7 @@ static NSString *const kShaderSource = @
 
 typedef struct { int32_t radius; int32_t hasCoarse; float lambda; int32_t subpixel; int32_t stride; int32_t propagate; int32_t temporal; int32_t level; float exact; int32_t fewer; float wideErr; int32_t wideRange; } SearchParams;
 typedef struct { float fieldUV[2]; float bwdUV[2]; float bwdScale; float zeroWeight; float step; int32_t useBwd; float margin; float same; uint32_t fieldW; uint32_t fieldH; } ChooseParams;
-typedef struct { float vectorScale; float errLimit; float agree; float phase; float fieldUV[2]; float bwdUV[2]; float bwdScale; float spread; int32_t pinSteps; uint32_t fieldW; uint32_t fieldH; } SynthParams;
+typedef struct { float vectorScale; float errLimit; float agree; float phase; float fieldUV[2]; float bwdUV[2]; float bwdScale; float spread; int32_t pinSteps; uint32_t fieldW; uint32_t fieldH; int32_t useBwd; } SynthParams;
 
 // MARK: - Shared GPU state
 
@@ -1247,6 +1258,7 @@ static void encodeSynth(FGPipelines *p, id<MTLCommandBuffer> cb, FGFrames *f, id
     if (state == nil) return;
     id<MTLTexture> level0 = f.curPyramid[0];
     id<MTLTexture> bwdLevel = f.curPyramid[kBwdFinest];
+    int skip = (int)tune("FRAMEGEN_TUNE_SKIP", 1);
     SynthParams sy = {.vectorScale = (float)f.width / (float)level0.width, .errLimit = tune("FRAMEGEN_TUNE_ERRLIMIT", 0.12f),
                       .agree = tune("FRAMEGEN_TUNE_AGREE", 0.06f), .phase = phase,
                       .fieldUV = {1.0f / (float)(kBlock * f.fwdSmooth.width), 1.0f / (float)(kBlock * f.fwdSmooth.height)},
@@ -1254,7 +1266,7 @@ static void encodeSynth(FGPipelines *p, id<MTLCommandBuffer> cb, FGFrames *f, id
                                 (float)bwdLevel.height / (float)level0.height / (float)(kBlock * f.bwdSmooth.height)},
                       .bwdScale = (float)level0.width / (float)bwdLevel.width,
                       .spread = tune("FRAMEGEN_TUNE_SPREAD", 2.0f), .pinSteps = (int)tune("FRAMEGEN_TUNE_PINSTEPS", 2),
-                      .fieldW = (uint32_t)f.fwd[0].width, .fieldH = (uint32_t)f.fwd[0].height};
+                      .fieldW = (uint32_t)f.fwd[0].width, .fieldH = (uint32_t)f.fwd[0].height, .useBwd = !(skip & 1)};
     if ((fgSteps & kStepPin) && !again) {
         id<MTLBlitCommandEncoder> clear = [cb blitCommandEncoder];
         [clear fillBuffer:f.pinTiles range:NSMakeRange(0, f.pinTiles.length) value:0];
