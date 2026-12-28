@@ -1023,27 +1023,30 @@ static id<MTLRenderPipelineState> copyPipeline(FGPipelines *p, MTLPixelFormat fo
 // Game frames and made frames, each in a texture of ours: waiting to be shown (see showSlot), and the newest game
 // frame kept as the next frame's "previous" (it was copied a second time for that before: one whole-picture copy
 // less per frame).
-enum { kSlots = 12 };  // (enough headroom for variable GPU latency and triple mode without exhausting slots)
+enum { kInitialSlots = 4, kSlots = 12 };  // start small for 16 GB unified memory; grow lazily up to kSlots on demand
 
 @interface FGFrames : NSObject {
   @public
     _Atomic bool slotBusy[kSlots];  // waiting to be shown
     _Atomic bool slotKept[kSlots];  // the previous game frame
+    id<MTLTexture> slotTex[kSlots]; // lazily allocated on presenterQueue up to kSlots
 }
-@property(nonatomic) NSArray<id<MTLTexture>> *slots;
+@property(nonatomic) id<MTLDevice> device;
+@property(nonatomic) int allocatedSlots;
+@property(nonatomic) CFTimeInterval lastHighSlotUse;
 @property(nonatomic) NSUInteger width, height;
 @property(nonatomic) MTLPixelFormat format;
-@property(nonatomic) id<MTLTexture> history;   // the previous frame, as shown: one of `slots`
+@property(nonatomic) id<MTLTexture> history;   // the previous frame, as shown: one of `slotTex`
 @property(nonatomic) int historySlot;  // which, or -1
 @property(nonatomic) NSArray<id<MTLTexture>> *prevPyramid, *curPyramid;
-@property(nonatomic) NSMutableArray<id<MTLTexture>> *fwd, *bwd;  // motion fields per level
+@property(nonatomic) NSMutableArray<id<MTLTexture>> *fwd, *bwd;  // motion fields per level (bwd nil when disabled)
 @property(nonatomic) NSMutableArray<id<MTLTexture>> *fwdSpare, *bwdSpare;  // for passing motion between neighbours
 @property(nonatomic) id<MTLTexture> fwdSmooth, bwdSmooth;
 @property(nonatomic) id<MTLTexture> lastFwd, lastBwd;  // the previous frame's fwdSmooth and bwdSmooth
 @property(nonatomic) NSUInteger fieldFrames;  // how many times motion was measured
 @property(nonatomic) int top;  // the coarsest level searched: the last one at least 40 pixels wide
 @property(nonatomic) id<MTLTexture> choice;  // per pixel of the finest level: the motion it follows, and how well it matched
-@property(nonatomic) id<MTLTexture> spareChoice;  // for refining it
+@property(nonatomic) id<MTLTexture> spareChoice;  // for refining it (nil when FRAMEGEN_TUNE_REFINES == 0)
 @property(nonatomic) id<MTLTexture> pin;  // per pixel, full size: pinned to the screen (a HUD), not moved
 @property(nonatomic) id<MTLBuffer> pinTiles;  // a byte per 16x16 pixels: any pinned pixel in it or on its border
 @property(nonatomic) id<MTLBuffer> projMid, projCur, cutFlag;  // projected block motions at t=0.5, t=1.0 and scene-cut flag
@@ -1057,6 +1060,14 @@ static float tune(const char *name, float value) {
     return v ? (float)atof(v) : value;
 }
 
+static BOOL bwdEnabled(void) {
+    return !(((int)tune("FRAMEGEN_TUNE_SKIP", 1)) & 1);
+}
+
+static int refinePasses(void) {
+    return (int)tune("FRAMEGEN_TUNE_REFINES", 0);
+}
+
 static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h,
                                   MTLTextureUsage usage) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:MAX(w, 1)
@@ -1068,13 +1079,18 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format, N
 
 static FGFrames *makeFrames(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLPixelFormat format) {
     FGFrames *f = [FGFrames new];
+    f.device = device;
     f.width = w;
     f.height = h;
     f.format = format;
     MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     f.historySlot = -1;
+    BOOL useBwd = bwdEnabled();
+    BOOL useRefine = refinePasses() > 0;
     NSMutableArray<id<MTLTexture>> *prev = [NSMutableArray new], *cur = [NSMutableArray new], *fwd = [NSMutableArray new],
-                                  *bwd = [NSMutableArray new], *fwdSpare = [NSMutableArray new], *bwdSpare = [NSMutableArray new];
+                                  *fwdSpare = [NSMutableArray new];
+    NSMutableArray<id<MTLTexture>> *bwd = useBwd ? [NSMutableArray new] : nil;
+    NSMutableArray<id<MTLTexture>> *bwdSpare = useBwd ? [NSMutableArray new] : nil;
     NSUInteger scale = 2, widest = (NSUInteger)tune("FRAMEGEN_TUNE_WIDEST", (float)kMotionWidest);
     while (scale < kMotionMostScale && (w + scale - 1) / scale > widest) scale++;
     NSUInteger lw = (w + scale - 1) / scale, lh = (h + scale - 1) / scale;
@@ -1085,9 +1101,11 @@ static FGFrames *makeFrames(id<MTLDevice> device, NSUInteger w, NSUInteger h, MT
         [cur addObject:makeTexture(device, MTLPixelFormatRGBA8Unorm, lw, lh, rw)];
         NSUInteger fw = (lw + kBlock - 1) / kBlock, fh = (lh + kBlock - 1) / kBlock;
         [fwd addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
-        [bwd addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
         [fwdSpare addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
-        [bwdSpare addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
+        if (useBwd) {
+            [bwd addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
+            [bwdSpare addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
+        }
         lw = (lw + 1) / 2;
         lh = (lh + 1) / 2;
     }
@@ -1098,11 +1116,13 @@ static FGFrames *makeFrames(id<MTLDevice> device, NSUInteger w, NSUInteger h, MT
     f.fwdSpare = fwdSpare;
     f.bwdSpare = bwdSpare;
     f.fwdSmooth = makeTexture(device, MTLPixelFormatRGBA16Float, fwd[0].width, fwd[0].height, rw);
-    f.bwdSmooth = makeTexture(device, MTLPixelFormatRGBA16Float, bwd[kBwdFinest].width, bwd[kBwdFinest].height, rw);
     f.lastFwd = makeTexture(device, MTLPixelFormatRGBA16Float, fwd[0].width, fwd[0].height, rw);
-    f.lastBwd = makeTexture(device, MTLPixelFormatRGBA16Float, bwd[kBwdFinest].width, bwd[kBwdFinest].height, rw);
+    if (useBwd) {
+        f.bwdSmooth = makeTexture(device, MTLPixelFormatRGBA16Float, bwd[kBwdFinest].width, bwd[kBwdFinest].height, rw);
+        f.lastBwd = makeTexture(device, MTLPixelFormatRGBA16Float, bwd[kBwdFinest].width, bwd[kBwdFinest].height, rw);
+    }
     f.choice = makeTexture(device, MTLPixelFormatRGBA16Float, cur[0].width, cur[0].height, rw);
-    f.spareChoice = makeTexture(device, MTLPixelFormatRGBA16Float, cur[0].width, cur[0].height, rw);
+    if (useRefine) f.spareChoice = makeTexture(device, MTLPixelFormatRGBA16Float, cur[0].width, cur[0].height, rw);
     f.pin = makeTexture(device, MTLPixelFormatR8Unorm, w, h, rw);
     NSUInteger tileBytes = (((w + 15) / 16) * ((h + 15) / 16) + 3) & ~(NSUInteger)3;
     f.pinTiles = [device newBufferWithLength:MAX(tileBytes, (NSUInteger)4) options:MTLResourceStorageModePrivate];
@@ -1110,14 +1130,15 @@ static FGFrames *makeFrames(id<MTLDevice> device, NSUInteger w, NSUInteger h, MT
     f.projMid = [device newBufferWithLength:projBlocks * 2 * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
     f.projCur = [device newBufferWithLength:projBlocks * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
     f.cutFlag = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
-    NSMutableArray<id<MTLTexture>> *slots = [NSMutableArray new];
-    for (int i = 0; i < kSlots; i++) {
+    for (int i = 0; i < kInitialSlots; i++) {
         id<MTLTexture> t = makeTexture(device, format, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
         if (t == nil) return nil;
-        [slots addObject:t];
+        f->slotTex[i] = t;
     }
-    f.slots = slots;
-    return (f.fwdSmooth && f.bwdSmooth && f.lastFwd && f.lastBwd && f.choice && f.spareChoice && f.pin && f.pinTiles && f.projMid && f.projCur && f.cutFlag) ? f : nil;
+    f.allocatedSlots = kInitialSlots;
+    BOOL bwdOK = !useBwd || (f.bwdSmooth && f.lastBwd);
+    BOOL refineOK = !useRefine || (f.spareChoice != nil);
+    return (f.fwdSmooth && f.lastFwd && f.choice && f.pin && f.pinTiles && f.projMid && f.projCur && f.cutFlag && bwdOK && refineOK) ? f : nil;
 }
 
 static void dispatch2D(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> state, NSUInteger w, NSUInteger h) {
@@ -1150,17 +1171,20 @@ static void encodeMiddle(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFra
         id<MTLTexture> t = f.lastFwd;
         f.lastFwd = f.fwdSmooth;
         f.fwdSmooth = t;
-        t = f.lastBwd;
-        f.lastBwd = f.bwdSmooth;
-        f.bwdSmooth = t;
+        if (f.lastBwd != nil && f.bwdSmooth != nil) {
+            t = f.lastBwd;
+            f.lastBwd = f.bwdSmooth;
+            f.bwdSmooth = t;
+        }
     }
     int temporal = f.fieldFrames > 0 ? 1 : 0;
     f.fieldFrames++;
     float lambda = tune("FRAMEGEN_TUNE_LAMBDA", 0.05f);
     int passes = (int)tune("FRAMEGEN_TUNE_PASSES", 0);
     int skip = (int)tune("FRAMEGEN_TUNE_SKIP", 1);  // development only: 1 backward motion (off: it offered wrong motion more than right), 2 choosing
+    BOOL useBwd = !(skip & 1) && f.bwd != nil && f.bwdSmooth != nil;
     for (int dir = 0; dir < 2; dir++) {
-        if (dir == 1 && (skip & 1)) continue;
+        if (dir == 1 && !useBwd) continue;
         NSArray<id<MTLTexture>> *a = dir == 0 ? f.prevPyramid : f.curPyramid;
         NSArray<id<MTLTexture>> *b = dir == 0 ? f.curPyramid : f.prevPyramid;
         NSMutableArray<id<MTLTexture>> *fields = dir == 0 ? f.fwd : f.bwd;
@@ -1234,13 +1258,18 @@ static void encodeMiddle(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFra
     // A half-size pixel's place in the field texture, whose texels are 8x8 blocks of it.
     ch.fieldUV[0] = 1.0f / (float)(kBlock * f.fwdSmooth.width);
     ch.fieldUV[1] = 1.0f / (float)(kBlock * f.fwdSmooth.height);
-    id<MTLTexture> bwdLevel = f.curPyramid[kBwdFinest];
-    ch.bwdUV[0] = (float)bwdLevel.width / (float)level0.width / (float)(kBlock * f.bwdSmooth.width);
-    ch.bwdUV[1] = (float)bwdLevel.height / (float)level0.height / (float)(kBlock * f.bwdSmooth.height);
-    ch.bwdScale = (float)level0.width / (float)bwdLevel.width;
+    if (useBwd) {
+        id<MTLTexture> bwdLevel = f.curPyramid[kBwdFinest];
+        ch.bwdUV[0] = (float)bwdLevel.width / (float)level0.width / (float)(kBlock * f.bwdSmooth.width);
+        ch.bwdUV[1] = (float)bwdLevel.height / (float)level0.height / (float)(kBlock * f.bwdSmooth.height);
+        ch.bwdScale = (float)level0.width / (float)bwdLevel.width;
+    } else {
+        ch.bwdUV[0] = ch.bwdUV[1] = 0.0f;
+        ch.bwdScale = 1.0f;
+    }
     ch.zeroWeight = tune("FRAMEGEN_TUNE_ZERO", 1.0f);
     ch.step = tune("FRAMEGEN_TUNE_STEP", 4.0f);
-    ch.useBwd = !(skip & 1);
+    ch.useBwd = useBwd ? 1 : 0;
     ch.margin = tune("FRAMEGEN_TUNE_MARGIN", 0.006f);
     ch.same = tune("FRAMEGEN_TUNE_SAME", 0.6f);
     ch.fieldW = (uint32_t)f.fwd[0].width;
@@ -1248,15 +1277,15 @@ static void encodeMiddle(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFra
     [enc setTexture:f.prevPyramid[0] atIndex:0];
     [enc setTexture:level0 atIndex:1];
     [enc setTexture:f.fwdSmooth atIndex:2];
-    [enc setTexture:f.bwdSmooth atIndex:3];
+    [enc setTexture:useBwd ? f.bwdSmooth : f.fwdSmooth atIndex:3];
     [enc setTexture:f.fwd[0] atIndex:5];
-    [enc setTexture:f.bwd[kBwdFinest] atIndex:6];
+    [enc setTexture:useBwd ? f.bwd[kBwdFinest] : f.fwd[0] atIndex:6];
     [enc setTexture:f.choice atIndex:4];
     [enc setBytes:&ch length:sizeof ch atIndex:0];
     [enc setBuffer:f.projMid offset:0 atIndex:1];
     if (!(skip & 2) && (fgSteps & kStepChoose)) dispatch2D(enc, p.choose, f.choice.width, f.choice.height);
     [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
-    int refines = (int)tune("FRAMEGEN_TUNE_REFINES", 0);
+    int refines = f.spareChoice != nil ? refinePasses() : 0;
     for (int pass = 0; pass < refines; pass++) {
         [enc setTexture:f.prevPyramid[0] atIndex:0];
         [enc setTexture:level0 atIndex:1];
@@ -1274,16 +1303,16 @@ static void encodeMiddle(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFra
 static SynthParams makeSynthParams(FGFrames *f, float phase) {
     id<MTLTexture> level0 = f.curPyramid[0];
     id<MTLTexture> bwdLevel = f.curPyramid[kBwdFinest];
-    int skip = (int)tune("FRAMEGEN_TUNE_SKIP", 1);
+    BOOL useBwd = bwdEnabled() && f.bwd != nil && f.bwdSmooth != nil;
     return (SynthParams){.vectorScale = (float)f.width / (float)level0.width,
                          .errLimit = tune("FRAMEGEN_TUNE_ERRLIMIT", 0.12f),
                          .agree = tune("FRAMEGEN_TUNE_AGREE", 0.06f), .phase = phase,
                          .fieldUV = {1.0f / (float)(kBlock * f.fwdSmooth.width), 1.0f / (float)(kBlock * f.fwdSmooth.height)},
-                         .bwdUV = {(float)bwdLevel.width / (float)level0.width / (float)(kBlock * f.bwdSmooth.width),
-                                   (float)bwdLevel.height / (float)level0.height / (float)(kBlock * f.bwdSmooth.height)},
-                         .bwdScale = (float)level0.width / (float)bwdLevel.width,
+                         .bwdUV = {useBwd ? (float)bwdLevel.width / (float)level0.width / (float)(kBlock * f.bwdSmooth.width) : 0.0f,
+                                   useBwd ? (float)bwdLevel.height / (float)level0.height / (float)(kBlock * f.bwdSmooth.height) : 0.0f},
+                         .bwdScale = useBwd ? (float)level0.width / (float)bwdLevel.width : 1.0f,
                          .spread = tune("FRAMEGEN_TUNE_SPREAD", 2.0f), .pinSteps = (int)tune("FRAMEGEN_TUNE_PINSTEPS", 2),
-                         .fieldW = (uint32_t)f.fwd[0].width, .fieldH = (uint32_t)f.fwd[0].height, .useBwd = !(skip & 1)};
+                         .fieldW = (uint32_t)f.fwd[0].width, .fieldH = (uint32_t)f.fwd[0].height, .useBwd = useBwd ? 1 : 0};
 }
 
 // Clear pinTiles and mark screen-pinned (HUD) pixels inside the caller's compute encoder (no Blit/Compute split).
@@ -1326,7 +1355,7 @@ static void encodeSynth(FGPipelines *p, id<MTLCommandBuffer> cb, FGFrames *f, id
     [enc setFragmentTexture:f.fwdSmooth atIndex:3];
     [enc setFragmentTexture:f.pin atIndex:4];
     [enc setFragmentTexture:f.fwd[0] atIndex:5];
-    [enc setFragmentTexture:f.bwd[kBwdFinest] atIndex:6];
+    [enc setFragmentTexture:sy.useBwd ? f.bwd[kBwdFinest] : f.fwd[0] atIndex:6];
     [enc setFragmentBytes:&sy length:sizeof sy atIndex:0];
     [enc setFragmentBuffer:f.pinTiles offset:0 atIndex:1];
     [enc setFragmentBuffer:f.projCur offset:0 atIndex:2];
@@ -1460,7 +1489,7 @@ __attribute__((visibility("default"))) void AlloyFG_ProfileForTest(id<MTLCommand
         encodeMiddle(p, e, f);
         [e endEncoding];
     };
-    f.history = f.slots[0];
+    f.history = f->slotTex[0];
     run(^(id<MTLCommandBuffer> cb) {
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         encodePyramid(p, e, f, prev);
@@ -1497,7 +1526,7 @@ __attribute__((visibility("default"))) void AlloyFG_ProfileForTest(id<MTLCommand
         fgSteps = kStepAll;
         t[6] = run(^(id<MTLCommandBuffer> cb) {
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-            [bl copyFromTexture:cur toTexture:f.slots[1]];
+            [bl copyFromTexture:cur toTexture:f->slotTex[1]];
             [bl endEncoding];
         });
         // As for a game frame: the pyramid, the motion, the made frame and the copy kept for the next frame.
@@ -1511,11 +1540,11 @@ __attribute__((visibility("default"))) void AlloyFG_ProfileForTest(id<MTLCommand
             [e endEncoding];
             encodeSynth(p, cb, f, cur, out, tune("FRAMEGEN_CHECK_PHASE", 0.5f));
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-            [bl copyFromTexture:cur toTexture:f.slots[1]];
+            [bl copyFromTexture:cur toTexture:f->slotTex[1]];
             [bl endEncoding];
         });
         // Not part of a game frame's work: each picture copied into a drawable when it is shown (two a game frame).
-        t[8] = run(^(id<MTLCommandBuffer> cb) { encodeCopy(p, cb, f.slots[1], out); });
+        t[8] = run(^(id<MTLCommandBuffer> cb) { encodeCopy(p, cb, f->slotTex[1], out); });
         for (int i = 0; i < kParts; i++) if (t[i] < best[i]) best[i] = t[i];
     }
     printf("steps:");
@@ -1534,7 +1563,7 @@ __attribute__((visibility("default"))) BOOL AlloyFG_MiddleForTest(id<MTLCommandQ
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     encodePyramid(p, enc, f, prev);
     [enc endEncoding];
-    f.history = f.slots[0];
+    f.history = f->slotTex[0];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit copyFromTexture:prev toTexture:f.history];
     [blit endEncoding];
@@ -2412,6 +2441,14 @@ static FGLayerState *layerStateForFrame(CAMetalLayer *layer, int mode, CFTimeInt
             else if (now - state.standbySince > 4.0) {
                 state.standby = YES;
                 if (state.gameFramebufferOnly) setOurFramebufferOnly(layer, YES);
+                dispatch_async(presenterQueue(), ^{
+                    if (state.standby) {
+                        state.frames = nil;
+                        state.lastContent = 0;
+                        state.lastShowReal = 0;
+                        state.smoothDelay = 0;
+                    }
+                });
                 if (debugMarks) FG_LOG("debug: standing by, the game's frames pass untouched\n");
             }
         }
@@ -2619,13 +2656,79 @@ static void followGameLayer(CAMetalLayer *own, id<MTLTexture> frame) {
 }
 
 // A free picture texture of `f`, taken (-1: none). `keep`: how many must stay free for game frames after this one.
-static int takeSlot(FGFrames *f, int keep) {
-    int free = 0, found = -1;
-    for (int i = 0; i < kSlots; i++)
-        if (!atomic_load(&f->slotBusy[i]) && !atomic_load(&f->slotKept[i])) { free++; if (found < 0) found = i; }
+// Reuses already-allocated slots first and grows lazily up to kSlots on demand (presenterQueue only).
+static int takeSlot(FGFrames *f, int keep, CFTimeInterval now) {
+    int free = 0, freeExisting = -1, freeNew = -1;
+    for (int i = 0; i < kSlots; i++) {
+        if (!atomic_load(&f->slotBusy[i]) && !atomic_load(&f->slotKept[i])) {
+            free++;
+            if (f->slotTex[i] != nil) {
+                if (freeExisting < 0) freeExisting = i;
+            } else if (freeNew < 0) {
+                freeNew = i;
+            }
+        }
+    }
+    int found = freeExisting >= 0 ? freeExisting : freeNew;
     if (found < 0 || free <= keep) return -1;
+    if (f->slotTex[found] == nil) {
+        id<MTLTexture> t = makeTexture(f.device, f.format, f.width, f.height,
+                                       MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        if (t == nil) return -1;
+        f->slotTex[found] = t;
+        if (found + 1 > f.allocatedSlots) f.allocatedSlots = found + 1;
+    }
+    if (found >= kInitialSlots) f.lastHighSlotUse = now;
     atomic_store(&f->slotBusy[found], true);
     return found;
+}
+
+// Release lazily-grown slots above kInitialSlots once they have been idle for 5 seconds (presenterQueue only).
+static void trimSlots(FGFrames *f, CFTimeInterval now) {
+    if (f == nil || f.allocatedSlots <= kInitialSlots) return;
+    if (now - f.lastHighSlotUse < 5.0) return;
+    int highest = kInitialSlots;
+    for (int i = kInitialSlots; i < kSlots; i++) {
+        if (f->slotTex[i] == nil) continue;
+        if (!atomic_load(&f->slotBusy[i]) && !atomic_load(&f->slotKept[i])) {
+            f->slotTex[i] = nil;
+        } else {
+            highest = i + 1;
+        }
+    }
+    f.allocatedSlots = highest;
+}
+
+// Unit test entry (FrameGenCheck memory): verifies lazy slot growth, reuse, trimming, and skipping disabled textures.
+__attribute__((visibility("default"))) int AlloyFG_MemoryForTest(void) {
+    int failures = 0;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    FGFrames *f = makeFrames(device, 640, 360, MTLPixelFormatBGRA8Unorm);
+    if (f == nil) return 1;
+    int nonNil = 0;
+    for (int i = 0; i < kSlots; i++) if (f->slotTex[i] != nil) nonNil++;
+    printf("initial slots: %d (expect %d), bwd nil: %d, spareChoice nil: %d\n",
+           nonNil, kInitialSlots, f.bwd == nil && f.bwdSmooth == nil && f.lastBwd == nil, f.spareChoice == nil);
+    if (nonNil != kInitialSlots || f.allocatedSlots != kInitialSlots || f.bwd != nil || f.bwdSmooth != nil || f.spareChoice != nil) failures++;
+    int s[6];
+    for (int i = 0; i < kInitialSlots; i++) s[i] = takeSlot(f, 0, 1.0);
+    if (f.allocatedSlots != kInitialSlots) failures++;
+    // Release one slot and re-take: must reuse without allocating a 5th slot.
+    atomic_store(&f->slotBusy[s[1]], false);
+    int reused = takeSlot(f, 0, 1.5);
+    if (reused != s[1] || f.allocatedSlots != kInitialSlots) failures++;
+    // All 4 busy -> 5th take grows lazily to 5.
+    s[4] = takeSlot(f, 1, 2.0);
+    if (s[4] != kInitialSlots || f.allocatedSlots != kInitialSlots + 1 || f->slotTex[kInitialSlots] == nil) failures++;
+    // Release high slot and trim before 5 s (must keep) then after 5 s (must free).
+    atomic_store(&f->slotBusy[s[4]], false);
+    trimSlots(f, 5.0);
+    if (f->slotTex[kInitialSlots] == nil) failures++;
+    trimSlots(f, 8.0);
+    if (f->slotTex[kInitialSlots] != nil || f.allocatedSlots != kInitialSlots) failures++;
+    printf("lazy grow & trim: grew to %d, trimmed back to %d\n", kInitialSlots + 1, f.allocatedSlots);
+    printf("%s\n", failures == 0 ? "PASS" : "FAIL");
+    return failures;
 }
 
 
@@ -2664,7 +2767,7 @@ static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot,
         if (made && target > 0 && got > target - lead + 0.25 * refresh) { lost(&stats.lostAfterWaiting); return; }
         id<MTLCommandBuffer> cb = [p.showQueue commandBuffer];
         cb.label = made ? @"Alloy frame generation: showing a made frame" : @"Alloy frame generation: showing a game frame";
-        encodeCopy(p, cb, f.slots[slot], drawable.texture);
+        encodeCopy(p, cb, f->slotTex[slot], drawable.texture);
         countShown(drawable, made ? state : nil, govEpoch, got, content);
         // Never a picture older than one already sent: a made frame whose game frame after it has been presented
         // would take the motion back (pictures out of order: motion jumped back and forth).
@@ -2751,7 +2854,8 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
 
     // Every game frame goes into a texture of ours: shown from it once our layer is up, and the next frame's
     // "previous" either way.
-    int realSlot = takeSlot(f, 0);
+    trimSlots(f, content);
+    int realSlot = takeSlot(f, 0, content);
     if (show && realSlot < 0) atomic_fetch_add(&stats.lostRealNoSlot, 1);
     CFTimeInterval showReal = 0;
     // The made frames of this game frame (one, or two when the game is held at a third of the display's rate).
@@ -2761,7 +2865,7 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
         if (show && realSlot >= 0) {
             id<MTLCommandBuffer> first = buffer(@"Alloy frame generation: game frame");
             id<MTLBlitCommandEncoder> blit = [first blitCommandEncoder];
-            [blit copyFromTexture:frame toTexture:f.slots[realSlot]];
+            [blit copyFromTexture:frame toTexture:f->slotTex[realSlot]];
             [blit endEncoding];
             [first addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 (void)drawable;  // the game's drawable stays with us until our work has read it
@@ -2836,7 +2940,7 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
     int planned = m.n;
     m.n = 0;
     for (int k = 0; k < planned; k++) {
-        int slot = takeSlot(f, 1);
+        int slot = takeSlot(f, 1, content);
         if (slot < 0) { atomic_fetch_add(&stats.lostNoDrawable, 1); fgGovernorMadeEpoch(&state->governor, govEpoch, NO); continue; }
         m.slot[m.n] = slot;
         m.show[m.n] = m.show[k];
@@ -2860,8 +2964,8 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
     if (generate) {
         // Drawn now, while f.history is still the frame before this one.
         for (int k = 0; k < m.n; k++) {
-            encodeSynth(p, ours, f, frame, f.slots[m.slot[k]], m.phase[k]);
-            if (greenMarks) encodeDebugMark(ours, f.slots[m.slot[k]]);
+            encodeSynth(p, ours, f, frame, f->slotTex[m.slot[k]], m.phase[k]);
+            if (greenMarks) encodeDebugMark(ours, f->slotTex[m.slot[k]]);
         }
         encodeDebugDump(ours, @[ f.history, frame, f.choice, f.fwd[0] ], @[ @"prev", @"cur", @"choice", @"fwd" ]);
         atomic_fetch_add(&stats.madeFrames, m.n);
@@ -2870,7 +2974,7 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
     // (Low delay has copied it already, in a buffer of its own, to show it at once.)
     if (realSlot >= 0 && !(lowDelay && show)) {
         id<MTLBlitCommandEncoder> blit = [ours blitCommandEncoder];
-        [blit copyFromTexture:frame toTexture:f.slots[realSlot]];
+        [blit copyFromTexture:frame toTexture:f->slotTex[realSlot]];
         [blit endEncoding];
     }
     // This frame's texture is the next frame's "previous"; the one before is free once it has been shown (whatever
@@ -2881,7 +2985,7 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
         if (!show) atomic_store(&f->slotBusy[realSlot], false);
     }
     f.historySlot = realSlot;
-    f.history = realSlot >= 0 ? f.slots[realSlot] : nil;
+    f.history = realSlot >= 0 ? f->slotTex[realSlot] : nil;
     f.hasHistory = realSlot >= 0;
     if (before >= 0 && before != realSlot) atomic_store(&f->slotKept[before], false);
     swapPyramids(f);
