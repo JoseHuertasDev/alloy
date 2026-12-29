@@ -286,20 +286,24 @@ static int hudCheck(const char *corePath) {
     id<MTLCommandQueue> queue = [device newCommandQueue];
     int failures = 0;
 
-    // 1. BGRA8Unorm_sRGB with 1-LSB white HUD jitter (255 vs 254) and 1-px green diagonal line (255 vs 254).
+    // 1. BGRA8Unorm_sRGB with 1-LSB white HUD jitter (255 vs 254), 1-px green diagonal (255 vs 254),
+    //    and a moving dark shadow block (sRGB 8..28) that must NOT be falsely pinned.
     {
         NSMutableData *a = [NSMutableData dataWithLength:4 * W * H], *b = [NSMutableData dataWithLength:4 * W * H],
-                      *got = [NSMutableData dataWithLength:4 * W * H];
-        for (int f = 0; f < 2; f++) {
-            uint8_t *buf = f == 0 ? a.mutableBytes : b.mutableBytes;
-            float shift = 24.0f * f;
-            uint8_t hi = f == 0 ? 255 : 254;
+                      *truth = [NSMutableData dataWithLength:4 * W * H], *got = [NSMutableData dataWithLength:4 * W * H];
+        for (int f = 0; f < 3; f++) {
+            float t = f == 0 ? 0.0f : (f == 1 ? 1.0f : 0.5f);
+            uint8_t *buf = f == 0 ? a.mutableBytes : (f == 1 ? b.mutableBytes : truth.mutableBytes);
+            float shift = 24.0f * t;
+            uint8_t hi = f == 1 ? 254 : 255;
             for (int y = 0; y < H; y++)
                 for (int x = 0; x < W; x++) {
                     float sx = x - shift;
                     int x0 = (int)floorf(sx);
                     float fx = sx - x0;
                     float v = noise(x0, y) * (1 - fx) + noise(x0 + 1, y) * fx;
+                    // Moving dark shadow strip (sRGB ~10..28, linear 0.003..0.012) to verify no dark over-pinning.
+                    if (y >= 240 && y < 300) v = 0.04f + 0.08f * v;
                     uint8_t c = (uint8_t)lroundf(v * 255);
                     uint8_t *px = buf + 4 * (y * W + x);
                     px[0] = c; px[1] = c; px[2] = c; px[3] = 255;
@@ -332,9 +336,10 @@ static int hudCheck(const char *corePath) {
                     if (px[0] < 250 || px[1] < 250 || px[2] < 250) hudBad++;
                 }
             }
-        printf("sRGB 1-LSB jitter: white HUD changed %d of 4800, 1-px diagonal changed %d of %d, ghosts %d\n",
-               hudBad, diagBad, diagCount, diagGhost);
-        if (hudBad != 0 || diagBad != 0 || diagGhost != 0) failures++;
+        double pMid = psnr(g, truth.bytes), pRepeat = psnr(b.bytes, truth.bytes);
+        printf("sRGB 1-LSB jitter: white HUD changed %d of 4800, 1-px diagonal changed %d of %d, ghosts %d, PSNR %.1f dB (repeat %.1f dB)\n",
+               hudBad, diagBad, diagCount, diagGhost, pMid, pRepeat);
+        if (hudBad != 0 || diagBad != 0 || diagGhost != 0 || pMid < pRepeat + 5.0) failures++;
     }
 
     // 2. RGBA16Float HDR with 1% UI jitter (3.0 vs 3.03) and 1-px diagonal HDR line (4.0 vs 4.04).
