@@ -103,7 +103,29 @@ static NSString *const kShaderSource = @
 "using namespace metal;\n"
 "constexpr sampler lin(coord::normalized, address::clamp_to_edge, filter::linear);\n"
 "constexpr sampler near(coord::normalized, address::clamp_to_edge, filter::nearest);\n"
-"inline float luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
+"inline float3 encodeYCoCg(float3 rgb) {\n"
+"  // C1-smooth HDR-safe transfer: exact linear [0..2/3] for SDR [0..1] (zero SDR highlight compression),\n"
+"  // smoothly compressing HDR (>1.0) into (2/3..1.0) so bright skies and lights retain full motion detail.\n"
+"  float3 c = max(rgb, 0.0);\n"
+"  c = select((2.0 / 3.0) * c, (2.0 / 3.0) + (1.0 / 3.0) * (c - 1.0) / (0.5 + (c - 1.0)), c > 1.0);\n"
+"  float y = dot(c, float3(0.299, 0.587, 0.114));\n"
+"  float co = 0.5 + 0.5 * (c.r - c.b);\n"
+"  float cg = 0.5 + 0.5 * (c.g - 0.5 * (c.r + c.b));\n"
+"  return float3(y, co, cg);\n"
+"}\n"
+"inline half pyrDiff(half3 a, half3 b) {\n"
+"  // 1.5x restores exact 1.0x SDR luma scale after the 2/3 linear slope; chroma catches isoluminant objects.\n"
+"  half3 d = abs(a - b);\n"
+"  return 1.5h * (d.x + 0.55h * (d.y + d.z));\n"
+"}\n"
+"inline uint packMotion(uint score, float2 v) {\n"
+"  uint qx = uint(clamp(int(round(v.x * 2.0)) + 512, 0, 1023));\n"
+"  uint qy = uint(clamp(int(round(v.y * 2.0)) + 512, 0, 1023));\n"
+"  return (clamp(score, 1u, 4095u) << 20) | (qy << 10) | qx;\n"
+"}\n"
+"inline float2 unpackMotion(uint packed) {\n"
+"  return float2(float(int(packed & 1023u) - 512), float(int((packed >> 10) & 1023u) - 512)) * 0.5;\n"
+"}\n"
 "\n"
 "kernel void fg_luma(texture2d<float, access::sample> src [[texture(0)]],\n"
 "                    texture2d<half, access::write> dst [[texture(1)]],\n"
@@ -112,9 +134,9 @@ static NSString *const kShaderSource = @
 "  float2 inv = 1.0 / float2(dst.get_width(), dst.get_height());\n"
 "  float2 uv = (float2(gid) + 0.5) * inv, d = 0.25 * inv;\n"
 "  // Four filtered reads a quarter of a pixel from the centre: the average of the 2x2 or 4x4 pixels it covers.\n"
-"  float l = luma(src.sample(lin, uv + float2(-d.x, -d.y)).rgb) + luma(src.sample(lin, uv + float2(d.x, -d.y)).rgb)\n"
-"          + luma(src.sample(lin, uv + float2(-d.x, d.y)).rgb) + luma(src.sample(lin, uv + float2(d.x, d.y)).rgb);\n"
-"  dst.write(half4(half(saturate(0.25 * l))), gid);\n"
+"  float3 rgb = 0.25 * (src.sample(lin, uv + float2(-d.x, -d.y)).rgb + src.sample(lin, uv + float2(d.x, -d.y)).rgb\n"
+"                     + src.sample(lin, uv + float2(-d.x, d.y)).rgb + src.sample(lin, uv + float2(d.x, d.y)).rgb);\n"
+"  dst.write(half4(half3(encodeYCoCg(rgb)), 1.0h), gid);\n"
 "}\n"
 "\n"
 "kernel void fg_down(texture2d<half, access::sample> src [[texture(0)]],\n"
@@ -134,16 +156,12 @@ static NSString *const kShaderSource = @
 "  return clamp(med3(a, b, c), lo, hi);\n"
 "}\n"
 "\n"
-"struct SearchParams { int radius; int hasCoarse; float lambda; int subpixel; int stride; int propagate; int temporal; int level; float exact; int fewer; };\n"
+"struct SearchParams { int radius; int hasCoarse; float lambda; int subpixel; int stride; int propagate; int temporal; int level; float exact; int fewer; float wideErr; int wideRange; };\n"
 "\n"
-"// One threadgroup of 8x8 threads per 8x8 block of `a`: the offset v for which a(x) best matches b(x + v). Each\n"
-"// thread reads one pixel of a window around the block (16x16 every other pixel, or the block itself): larger\n"
-"// windows tell repeating texture (siding, fences, leaves) apart. Candidates are scored eight at a time, a thread\n"
-"// adding its pixel's difference for all eight, one exchange through threadgroup memory giving the costs. A cost on\n"
-"// straying from the predicted motion (the coarser level's, or the neighbours' median) keeps the field in one piece\n"
-"// where the picture can't tell; predicting zero, as before, tore whole areas apart in camera turns.\n"
-"// Candidates: no motion, the coarser level's motion of this block and its 8 neighbours (or, when `propagate`, this\n"
-"// level's own), the previous frame's motion here (`temporal`), then a search around the best.\n"
+"// One threadgroup of 8x8 threads per 8x8 block of `a`: the offset v for which a(x) best matches b(x + v).\n"
+"// Uses YCoCg perceptual distance, double-buffered threadgroup reduction (1 barrier per flush), candidate\n"
+"// deduplication, 2-stage coarse search at the coarsest level, and adaptive wide recovery on high-error blocks\n"
+"// so small fast-moving foreground objects are found without slowing down background blocks.\n"
 "kernel void fg_search(texture2d<half, access::sample> a [[texture(0)]],\n"
 "                      texture2d<half, access::sample> b [[texture(1)]],\n"
 "                      texture2d<half, access::read> coarse [[texture(2)]],\n"
@@ -155,15 +173,17 @@ static NSString *const kShaderSource = @
 "                      uint simd [[simdgroup_index_in_threadgroup]],\n"
 "                      uint lane [[thread_index_in_simdgroup]],\n"
 "                      uint simds [[simdgroups_per_threadgroup]]) {\n"
-"  threadgroup float partial[8][8];\n"
+"  threadgroup float partial[2][8][8];\n"
+"  uint pbuf = 0;\n"
 "  int2 sizeA = int2(a.get_width(), a.get_height());\n"
 "  float2 invA = 1.0 / float2(sizeA);\n"
 "  float2 invB = 1.0 / float2(b.get_width(), b.get_height());\n"
 "  int2 q = int2(block) * 8 + 4 - 4 * p.stride + int2(lt) * p.stride;\n"
 "  float2 qc = float2(q) + 0.5;\n"
-"  float va = float(a.sample(lin, qc * invA).r);\n"
+"  half3 va = a.sample(lin, qc * invA).rgb;\n"
 "  float2 best = float2(0.0);\n"
 "  float bestCost = INFINITY;\n"
+"  float bestRaw = INFINITY;\n"
 "  float2 pred = float2(0.0);\n"
 "  float2 cands[11];\n"
 "  int nc = 0;\n"
@@ -178,9 +198,11 @@ static NSString *const kShaderSource = @
 "      for (int dx = -1; dx <= 1; dx++, k++) {\n"
 "        float2 v = round(float2(coarse.read(uint2(clamp(c + int2(dx, dy), int2(0), cs - 1))).xy) * s * 2.0) * 0.5;\n"
 "        xs[k] = v.x; ys[k] = v.y;\n"
-"        // (p.fewer: not the four diagonal neighbours, whose motion is nearly always one of the others': eight\n"
-"        // motions at most, scored in one go instead of two. Recorded game frames score the same or better.)\n"
-"        if (!p.fewer || dx == 0 || dy == 0) cands[nc++] = v;\n"
+"        if (!p.fewer || dx == 0 || dy == 0) {\n"
+"          bool dup = false;\n"
+"          for (int j = 0; j < nc; j++) if (all(abs(cands[j] - v) < 0.1)) { dup = true; break; }\n"
+"          if (!dup) cands[nc++] = v;\n"
+"        }\n"
 "      }\n"
 "    pred = p.propagate ? float2(med9(xs), med9(ys)) : float2(xs[4], ys[4]);\n"
 "  }\n"
@@ -188,47 +210,125 @@ static NSString *const kShaderSource = @
 "    int2 ls = int2(last.get_width(), last.get_height());\n"
 "    int sc = 1 << p.level;\n"
 "    int2 lb = clamp(int2(block) * sc + sc / 2, int2(0), ls - 1);\n"
-"    cands[nc++] = round(float2(last.read(uint2(lb)).xy) / float(sc) * 2.0) * 0.5;\n"
+"    float2 tv = round(float2(last.read(uint2(lb)).xy) / float(sc) * 2.0) * 0.5;\n"
+"    bool dup = false;\n"
+"    for (int j = 0; j < nc; j++) if (all(abs(cands[j] - tv) < 0.1)) { dup = true; break; }\n"
+"    if (!dup) cands[nc++] = tv;\n"
 "  }\n"
 "  float2 batch[8];\n"
 "  int n = 0;\n"
-"  auto flush = [&]() {\n"
-"    for (int i = 0; i < 8; i++) {\n"
-"      float d = i < n ? abs(va - float(b.sample(lin, (qc + batch[i]) * invB).r)) : 0.0;\n"
-"      float s = simd_sum(d);\n"
-"      if (lane == 0) partial[simd][i] = s;\n"
-"    }\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (int i = 0; i < n; i++) {\n"
-"      float total = 0.0;\n"
-"      for (uint g = 0; g < simds; g++) total += partial[g][i];\n"
-"      float2 dv = abs(batch[i] - pred);\n"
-"      total += p.lambda * (dv.x + dv.y);\n"
-"      if (total < bestCost) { bestCost = total; best = batch[i]; }\n"
-"    }\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    n = 0;\n"
-"  };\n"
-"  auto add = [&](float2 v) { batch[n++] = v; if (n == 8) flush(); };\n"
-"  for (int i = 0; i < nc; i++) add(cands[i]);\n"
-"  if (n > 0) flush();\n"
+"#define FG_FLUSH() do { \\\n"
+"    for (int _fi = 0; _fi < n; _fi++) { \\\n"
+"      float2 _ub = (qc + batch[_fi]) * invB; \\\n"
+"      bool _off = any(_ub < 0.0) || any(_ub > 1.0); \\\n"
+"      float _d = _off ? 0.16 : float(pyrDiff(va, b.sample(lin, _ub).rgb)); \\\n"
+"      float _s = simd_sum(_d); \\\n"
+"      if (lane == 0) partial[pbuf][simd][_fi] = _s; \\\n"
+"    } \\\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup); \\\n"
+"    for (int _fi = 0; _fi < n; _fi++) { \\\n"
+"      float _raw = 0.0; \\\n"
+"      for (uint _g = 0; _g < simds; _g++) _raw += partial[pbuf][_g][_fi]; \\\n"
+"      float2 _dv = abs(batch[_fi] - pred); \\\n"
+"      float _dsum = _dv.x + _dv.y; \\\n"
+"      float _total = _raw + p.lambda * (p.level <= 1 ? min(_dsum, 20.0) : _dsum); \\\n"
+"      if (_total < bestCost) { bestCost = _total; bestRaw = _raw; best = batch[_fi]; } \\\n"
+"    } \\\n"
+"    pbuf ^= 1u; \\\n"
+"    n = 0; \\\n"
+"  } while (0)\n"
+"#define FG_ADD(v) do { batch[n++] = (v); if (n == 8) FG_FLUSH(); } while (0)\n"
+"  for (int i = 0; i < nc; i++) FG_ADD(cands[i]);\n"
+"  if (n > 0) FG_FLUSH();\n"
 "  // Nothing to find where a motion on offer already matches all but exactly (a still picture, a menu, a HUD).\n"
-"  bool found = bestCost < p.exact * 64.0;\n"
+"  bool found = bestRaw < p.exact * 64.0;\n"
 "  float2 center = best;\n"
-"  for (int dy = -p.radius; dy <= p.radius && !found; dy++)\n"
-"    for (int dx = -p.radius; dx <= p.radius; dx++)\n"
-"      if (dx != 0 || dy != 0) add(center + float2(dx, dy));\n"
-"  if (n > 0) flush();\n"
+"  if (!found && p.radius > 3) {\n"
+"    // Wide horizontal range at coarsest level (up to +/-14 = +/-448 px at 1440x900 for fast camera turns),\n"
+"    // stride-2 grid then 3x3 refine (still ~2x fewer taps than dense 15x15 while doubling horizontal reach).\n"
+"    int rx = max(p.radius * 2, 14) & ~1;\n"
+"    int ry = 6;\n"
+"    for (int dy = -1; dy <= 1; dy++)\n"
+"      for (int dx = -1; dx <= 1; dx++)\n"
+"        if (dx != 0 || dy != 0) FG_ADD(center + float2(dx, dy));\n"
+"    for (int dy = -ry; dy <= ry; dy += 2)\n"
+"      for (int dx = -rx; dx <= rx; dx += 2)\n"
+"        if (dx != 0 || dy != 0) FG_ADD(center + float2(dx, dy));\n"
+"    if (n > 0) FG_FLUSH();\n"
+"    float2 delta = abs(best - center);\n"
+"    if (delta.x > 1.0 || delta.y > 1.0) {\n"
+"      center = best;\n"
+"      for (int dy = -1; dy <= 1; dy++)\n"
+"        for (int dx = -1; dx <= 1; dx++)\n"
+"          if (dx != 0 || dy != 0) FG_ADD(center + float2(dx, dy));\n"
+"      if (n > 0) FG_FLUSH();\n"
+"    }\n"
+"  } else if (!found && p.radius > 0) {\n"
+"    for (int dy = -p.radius; dy <= p.radius; dy++)\n"
+"      for (int dx = -p.radius; dx <= p.radius; dx++)\n"
+"        if (dx != 0 || dy != 0) FG_ADD(center + float2(dx, dy));\n"
+"    if (n > 0) FG_FLUSH();\n"
+"  }\n"
+"  // Adaptive recovery on high-error blocks (uniform across the threadgroup): catches small fast foreground\n"
+"  // objects that were too small to register at the coarsest pyramid level, centered relative to camera motion.\n"
+"  if (p.wideRange > 0) {\n"
+"    bool isInner = (p.stride == 1) || (lt.x >= 2 && lt.x <= 5 && lt.y >= 2 && lt.y <= 5);\n"
+"    float dIn = isInner ? float(pyrDiff(va, b.sample(lin, (qc + best) * invB).rgb)) : 0.0;\n"
+"    float sIn = simd_sum(dIn);\n"
+"    if (lane == 0) partial[pbuf][simd][0] = sIn;\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"    float innerSum = 0.0;\n"
+"    for (uint _g = 0; _g < simds; _g++) innerSum += partial[pbuf][_g][0];\n"
+"    pbuf ^= 1u;\n"
+"    float innerAvg = innerSum / (p.stride == 1 ? 64.0 : 16.0);\n"
+"    if (innerAvg > p.wideErr) {\n"
+"      float2 savedBest = best;\n"
+"      float savedCost = bestCost;\n"
+"      float savedRaw = bestRaw;\n"
+"      float2 qTight = float2(int2(block) * 8 + int2(lt)) + 0.5;\n"
+"      half3 vaT = a.sample(lin, qTight * invA).rgb;\n"
+"      float dSaved = float(pyrDiff(vaT, b.sample(lin, (qTight + savedBest) * invB).rgb));\n"
+"      float sSaved = simd_sum(dSaved);\n"
+"      if (lane == 0) partial[pbuf][simd][0] = sSaved;\n"
+"      threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"      float tightBase = 0.0;\n"
+"      for (uint _g = 0; _g < simds; _g++) tightBase += partial[pbuf][_g][0];\n"
+"      pbuf ^= 1u;\n"
+"      if (tightBase > p.wideErr * 64.0) {\n"
+"        float2 origQc = qc; half3 origVa = va;\n"
+"        qc = qTight; va = vaT;\n"
+"        bestRaw = tightBase; bestCost = tightBase; best = savedBest;\n"
+"        float2 baseCenter = round(savedBest);\n"
+"        int wr = p.wideRange;\n"
+"        int step = 3;\n"
+"        int wy = min(6, max(step, (wr / 2 / step) * step));\n"
+"        for (int dy = -wy; dy <= wy; dy += step)\n"
+"          for (int dx = -wr; dx <= wr; dx += step)\n"
+"            if (dx != 0 || dy != 0) FG_ADD(baseCenter + float2(dx, dy));\n"
+"        if (n > 0) FG_FLUSH();\n"
+"        center = best;\n"
+"        for (int dy = -1; dy <= 1; dy++)\n"
+"          for (int dx = -1; dx <= 1; dx++)\n"
+"            if (dx != 0 || dy != 0) FG_ADD(center + float2(dx, dy));\n"
+"        if (n > 0) FG_FLUSH();\n"
+"        qc = origQc; va = origVa;\n"
+"        float maxAccept = (p.level >= 2 ? 0.15 : 0.07) * 64.0;\n"
+"        if (bestRaw > maxAccept || bestRaw > tightBase * 0.58) {\n"
+"          best = savedBest; bestCost = savedCost; bestRaw = savedRaw;\n"
+"        }\n"
+"      }\n"
+"    }\n"
+"  }\n"
 "  if (p.subpixel && !found) {\n"
-"    // Half a pixel each way: all eight around the best (1), or the four along the axes (2), which is within\n"
-"    // 0.01 dB of the eight on recorded game frames.\n"
 "    center = best;\n"
 "    for (int dy = -1; dy <= 1; dy++)\n"
 "      for (int dx = -1; dx <= 1; dx++)\n"
-"        if ((dx != 0 || dy != 0) && (p.subpixel == 1 || dx == 0 || dy == 0)) add(center + 0.5 * float2(dx, dy));\n"
-"    if (n > 0) flush();\n"
+"        if ((dx != 0 || dy != 0) && (p.subpixel == 1 || dx == 0 || dy == 0)) FG_ADD(center + 0.5 * float2(dx, dy));\n"
+"    if (n > 0) FG_FLUSH();\n"
 "  }\n"
-"  if (lt.x == 0 && lt.y == 0) field.write(half4(half2(best), half(bestCost / 64.0), 0.0h), block);\n"
+"#undef FG_ADD\n"
+"#undef FG_FLUSH\n"
+"  if (lt.x == 0 && lt.y == 0) field.write(half4(half2(best), half(bestRaw / 64.0), 0.0h), block);\n"
 "}\n"
 "\n"
 "kernel void fg_median(texture2d<half, access::read> src [[texture(0)]],\n"
@@ -246,41 +346,120 @@ static NSString *const kShaderSource = @
 "  dst.write(half4(half(med9(xs)), half(med9(ys)), 0.0h, 0.0h), gid);\n"
 "}\n"
 "\n"
-"struct ChooseParams { float2 fieldUV; float2 bwdUV; float bwdScale; float zeroWeight; float step; int useBwd; float margin; float same; };\n"
-"struct SynthParams { float vectorScale; float errLimit; float agree; float phase; float2 fieldUV; float spread; int pinSteps; };\n"
+"kernel void fg_clear_proj(device uint *projMid [[buffer(0)]],\n"
+"                          device uint *projCur [[buffer(1)]],\n"
+"                          constant uint &count [[buffer(2)]],\n"
+"                          uint gid [[thread_position_in_grid]]) {\n"
+"  if (gid >= count) return;\n"
+"  projMid[gid * 2] = 0u;\n"
+"  projMid[gid * 2 + 1] = 0u;\n"
+"  projCur[gid] = 0u;\n"
+"}\n"
+"\n"
+"// Forward-projects block motions from t=0 (prev) to t=0.5 (projMid: fastest reliable foreground + cleanest\n"
+"// surface) and t=1.0 (projCur: for occlusion vs disocclusion disambiguation in fg_synth).\n"
+"kernel void fg_project(texture2d<half, access::read> fwdRaw [[texture(0)]],\n"
+"                       texture2d<half, access::read> fwdSmooth [[texture(1)]],\n"
+"                       device atomic_uint *projMid [[buffer(2)]],\n"
+"                       device atomic_uint *projCur [[buffer(3)]],\n"
+"                       uint2 gid [[thread_position_in_grid]]) {\n"
+"  int2 sz = int2(fwdRaw.get_width(), fwdRaw.get_height());\n"
+"  if (int(gid.x) >= sz.x || int(gid.y) >= sz.y) return;\n"
+"  half4 raw = fwdRaw.read(gid);\n"
+"  float2 v = float2(raw.xy);\n"
+"  float err = float(raw.z);\n"
+"  float2 vs = float2(fwdSmooth.read(gid).xy);\n"
+"  if (err < 0.08) {\n"
+"    float speed = length(v);\n"
+"    float div = length(v - vs);\n"
+"    uint fastScore = uint(clamp(1.0 + speed * 8.0 + div * 20.0 + (err < 0.03 ? 400.0 : 0.0), 1.0, 4095.0));\n"
+"    uint bestScore = uint(clamp((1.0 - saturate(err * 8.0)) * 3800.0 + 1.0, 1.0, 4095.0));\n"
+"    uint pkFast = packMotion(fastScore, v);\n"
+"    uint pkBest = packMotion(bestScore, vs);\n"
+"    float2 mid = float2(gid) + 0.5 + 0.5 * (v / 8.0);\n"
+"    int2 mb = int2(floor(mid - 0.5));\n"
+"    for (int dy = 0; dy <= 1; dy++)\n"
+"      for (int dx = 0; dx <= 1; dx++) {\n"
+"        int2 q = mb + int2(dx, dy);\n"
+"        if (all(q >= 0) && all(q < sz)) {\n"
+"          uint idx = uint(q.y * sz.x + q.x);\n"
+"          atomic_fetch_max_explicit(&projMid[idx * 2], pkFast, memory_order_relaxed);\n"
+"          atomic_fetch_max_explicit(&projMid[idx * 2 + 1], pkBest, memory_order_relaxed);\n"
+"        }\n"
+"      }\n"
+"    float2 curP = float2(gid) + 0.5 + (v / 8.0);\n"
+"    int2 cb = int2(floor(curP));\n"
+"    if (all(cb >= 0) && all(cb < sz)) {\n"
+"      uint idx = uint(cb.y * sz.x + cb.x);\n"
+"      // Project into the single landing block scored by match quality (bestScore), not fastScore/2x2,\n"
+"      // so fast camera-turn backgrounds never overwrite slow/stationary foreground characters in projCur.\n"
+"      uint pkCur = packMotion(bestScore, v);\n"
+"      atomic_fetch_max_explicit(&projCur[idx], pkCur, memory_order_relaxed);\n"
+"    }\n"
+"  }\n"
+"}\n"
+"\n"
+"// Single-threadgroup global scene-cut detector over the motion field's residual match errors.\n"
+"kernel void fg_scenecut(texture2d<half, access::read> fwdRaw [[texture(0)]],\n"
+"                        device float *cutFlag [[buffer(0)]],\n"
+"                        uint lid [[thread_index_in_threadgroup]],\n"
+"                        uint simd [[simdgroup_index_in_threadgroup]],\n"
+"                        uint lane [[thread_index_in_simdgroup]],\n"
+"                        uint simds [[simdgroups_per_threadgroup]]) {\n"
+"  threadgroup float sumErr[8];\n"
+"  threadgroup float sumBad[8];\n"
+"  uint w = fwdRaw.get_width(), h = fwdRaw.get_height(), total = w * h;\n"
+"  float errAcc = 0.0, badAcc = 0.0;\n"
+"  for (uint i = lid; i < total; i += 64u) {\n"
+"    float e = float(fwdRaw.read(uint2(i % w, i / w)).z);\n"
+"    errAcc += e;\n"
+"    badAcc += e > 0.11 ? 1.0 : 0.0;\n"
+"  }\n"
+"  float sE = simd_sum(errAcc), sB = simd_sum(badAcc);\n"
+"  if (lane == 0) { sumErr[simd] = sE; sumBad[simd] = sB; }\n"
+"  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+"  if (lid == 0) {\n"
+"    float totE = 0.0, totB = 0.0;\n"
+"    for (uint g = 0; g < simds; g++) { totE += sumErr[g]; totB += sumBad[g]; }\n"
+"    float denom = max(float(total), 1.0);\n"
+"    float meanErr = totE / denom, badFrac = totB / denom;\n"
+"    cutFlag[0] = (badFrac > 0.65 && meanErr > 0.12) ? 1.0 : 0.0;\n"
+"  }\n"
+"}\n"
+"\n"
+"struct ChooseParams { float2 fieldUV; float2 bwdUV; float bwdScale; float zeroWeight; float step; int useBwd; float margin; float same; uint fieldW; uint fieldH; };\n"
+"struct SynthParams { float vectorScale; float errLimit; float agree; float phase; float2 fieldUV; float2 bwdUV; float bwdScale; float spread; int pinSteps; uint fieldW; uint fieldH; int useBwd; int isLinear; int _pad; };\n"
 "\n"
 "inline float windowError(texture2d<half, access::sample> prev, texture2d<half, access::sample> cur,\n"
 "                         float2 pix, float2 m, float2 inv, float step) {\n"
-"  // A window of pixels around it: steadier than a few pixels where texture repeats (leaves, grass, siding).\n"
-"  // 3x3, `step` pixels apart (the step carries the window size).\n"
-"  float e = 0.0;\n"
+"  half e = 0.0h;\n"
+"  float2 baseA = (pix - 0.5 * m) * inv, baseB = (pix + 0.5 * m) * inv;\n"
+"  float2 stepUV = float2(step) * inv;\n"
 "  for (int dy = -1; dy <= 1; dy++)\n"
 "    for (int dx = -1; dx <= 1; dx++) {\n"
-"      float2 o = float2(dx, dy) * step;\n"
-"      float w = (dx == 0 && dy == 0) ? 2.0 : 1.0;\n"
-"      float2 ua = (pix + o - 0.5 * m) * inv, ub = (pix + o + 0.5 * m) * inv;\n"
-"      // Off the picture on either side (something entering or leaving it): neither a match nor a mismatch.\n"
+"      float2 o = float2(dx, dy) * stepUV;\n"
+"      half w = (dx == 0 && dy == 0) ? 2.0h : 1.0h;\n"
+"      float2 ua = baseA + o, ub = baseB + o;\n"
 "      bool off = any(ua < 0.0) || any(ua > 1.0) || any(ub < 0.0) || any(ub > 1.0);\n"
-"      e += w * (off ? 0.06 : abs(float(prev.sample(lin, ua).r) - float(cur.sample(lin, ub).r)));\n"
+"      e += w * (off ? 0.06h : pyrDiff(prev.sample(lin, ua).rgb, cur.sample(lin, ub).rgb));\n"
 "    }\n"
-"  return e / 10.0;\n"
+"  return float(e) * 0.1;\n"
 "}\n"
 "\n"
 "inline float crossError(texture2d<half, access::sample> prev, texture2d<half, access::sample> cur,\n"
 "                        float2 pix, float2 m, float2 inv) {\n"
-"  // The pixel itself counts most; its neighbours a pixel away settle ties in flat areas.\n"
 "  float2 offs[5] = { float2(0, 0), float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1) };\n"
 "  float w[5] = { 0.6, 0.1, 0.1, 0.1, 0.1 };\n"
 "  float e = 0.0;\n"
 "  for (int i = 0; i < 5; i++) {\n"
-"    float a = float(prev.sample(lin, (pix + offs[i] - 0.5 * m) * inv).r);\n"
-"    float b = float(cur.sample(lin, (pix + offs[i] + 0.5 * m) * inv).r);\n"
-"    e += w[i] * abs(a - b);\n"
+"    half3 a = prev.sample(lin, (pix + offs[i] - 0.5 * m) * inv).rgb;\n"
+"    half3 b = cur.sample(lin, (pix + offs[i] + 0.5 * m) * inv).rgb;\n"
+"    e += w[i] * pyrDiff(a, b);\n"
 "  }\n"
 "  return e;\n"
 "}\n"
 "\n"
-"// One thread per pixel of the half-size luminance: which motion each part of the middle frame follows.\n"
+"// One thread per pixel of the half-size pyramid: which motion each part of the middle frame follows.\n"
 "kernel void fg_choose(texture2d<half, access::sample> prev [[texture(0)]],\n"
 "                      texture2d<half, access::sample> cur [[texture(1)]],\n"
 "                      texture2d<half, access::sample> fwd [[texture(2)]],\n"
@@ -289,39 +468,96 @@ static NSString *const kShaderSource = @
 "                      texture2d<half, access::sample> fwdRaw [[texture(5)]],\n"
 "                      texture2d<half, access::sample> bwdRaw [[texture(6)]],\n"
 "                      constant ChooseParams &p [[buffer(0)]],\n"
+"                      const device uint *projMid [[buffer(1)]],\n"
 "                      uint2 gid [[thread_position_in_grid]]) {\n"
 "  if (gid.x >= choice.get_width() || gid.y >= choice.get_height()) return;\n"
 "  float2 inv = 1.0 / float2(choice.get_width(), choice.get_height());\n"
 "  float2 pix = float2(gid) + 0.5;\n"
 "  float2 fuv = pix * p.fieldUV;\n"
-"  // Where the pixel came from: motion read here, and again at the place it points back to (in the previous frame\n"
-"  // for forward motion, in this frame for backward), which is the motion of the thing that moved here.\n"
 "  float2 f0 = float2(fwd.sample(lin, fuv).xy);\n"
-"  float2 buv = pix * p.bwdUV;\n"
-"  float2 b0 = -float2(bwd.sample(lin, buv).xy) * p.bwdScale;\n"
 "  float2 f1 = float2(fwd.sample(near, fuv - 0.5 * f0 * p.fieldUV).xy);\n"
-"  float2 b1 = -float2(bwd.sample(near, buv + 0.5 * b0 * p.bwdUV).xy) * p.bwdScale;\n"
-"  // And the motion before smoothing: the smoothing that steadies large areas wipes out the thin line of blocks at\n"
-"  // the edge of a flat object, which are the only ones that see it move.\n"
 "  float2 f2 = float2(fwdRaw.sample(near, fuv).xy);\n"
-"  float2 b2 = -float2(bwdRaw.sample(near, buv).xy) * p.bwdScale;\n"
-"  float2 cand[6] = { f0, b0, f1, b1, f2, b2 };\n"
-"  // The smooth motion here first: where the picture can't tell (a flat wall, a dark corner) every place then\n"
-"  // follows the same field as its neighbours, and the drawing reads once instead of four times. (No motion used to\n"
-"  // win those ties: flat areas came out as a patchwork of moving and still, harmless to look at but drawn four\n"
-"  // times.) No motion and the others must be clearly better: a still HUD stays sharp over a moving world.\n"
-"  float2 m = f0;\n"
-"  float bestErr = p.step > 0.0 ? windowError(prev, cur, pix, f0, inv, p.step) : crossError(prev, cur, pix, f0, inv);\n"
-"  float ez = p.zeroWeight * (p.step > 0.0 ? windowError(prev, cur, pix, float2(0.0), inv, p.step) : crossError(prev, cur, pix, float2(0.0), inv)) + p.margin;\n"
-"  if (ez < bestErr) { bestErr = ez; m = float2(0.0); }\n"
-"  for (int i = 1; i < 6; i++) {\n"
-"    if (!p.useBwd && (i & 1)) continue;\n"
-"    // Much the same as the smooth motion (most of a picture): nothing to gain.\n"
-"    if (all(abs(cand[i] - f0) < p.same)) continue;\n"
-"    float e = (p.step > 0.0 ? windowError(prev, cur, pix, cand[i], inv, p.step) : crossError(prev, cur, pix, cand[i], inv)) + p.margin;\n"
-"    if (e < bestErr) { bestErr = e; m = cand[i]; }\n"
+"  float2 b0 = float2(0.0), b1 = float2(0.0), b2 = float2(0.0);\n"
+"  if (p.useBwd) {\n"
+"    float2 buv = pix * p.bwdUV;\n"
+"    b0 = -float2(bwd.sample(lin, buv).xy) * p.bwdScale;\n"
+"    b1 = -float2(bwd.sample(near, buv + 0.5 * b0 * p.bwdUV).xy) * p.bwdScale;\n"
+"    b2 = -float2(bwdRaw.sample(near, buv).xy) * p.bwdScale;\n"
 "  }\n"
-"  // (w: the smooth motion was kept. Between such neighbours the drawing follows the field as it turns.)\n"
+"  // Forward-projected midpoint candidates (finds fast moving foreground objects that moved away from their prev blocks).\n"
+"  int2 pb = clamp(int2(gid) / 8, int2(0), int2(int(p.fieldW) - 1, int(p.fieldH) - 1));\n"
+"  uint pidx = uint(pb.y * int(p.fieldW) + pb.x);\n"
+"  uint pkFast = projMid[pidx * 2];\n"
+"  uint pkBest = projMid[pidx * 2 + 1];\n"
+"  float2 pFast = pkFast != 0u ? unpackMotion(pkFast) : f0;\n"
+"  float2 pBest = pkBest != 0u ? unpackMotion(pkBest) : f0;\n"
+"  float2 cand[8] = { f0, b0, f1, b1, f2, b2, pFast, pBest };\n"
+"  float2 m = f0;\n"
+"  float f0Err = p.step > 0.0 ? windowError(prev, cur, pix, f0, inv, p.step) : crossError(prev, cur, pix, f0, inv);\n"
+"  float bestErr = f0Err;\n"
+"  // Check forward-projected fast foreground object with a tight step=2 window.\n"
+"  // Only guard against fast-sweeping camera turns (>50 px full-res) overwriting a slow/stationary foreground\n"
+"  // character or semi-transparent subtitles; never block pFast over normal slow/medium backgrounds.\n"
+"  bool hasDistinctFast = pkFast != 0u && length(pFast - f0) >= 3.0;\n"
+"  bool f0Huge = any(abs(f0) > 24.0);\n"
+"  bool f0Still = all(abs(f0) < 3.0) || (f0Huge && (all(abs(f2) < 8.0) || (p.useBwd && all(abs(b2) < 8.0))));\n"
+"  if (f0Err <= p.margin && !(f0Huge && (all(abs(f2) < 8.0) || (p.useBwd && all(abs(b2) < 8.0))))) {\n"
+"    if (hasDistinctFast && !f0Still) {\n"
+"      float eFast = windowError(prev, cur, pix, pFast, inv, 2.0);\n"
+"      if (eFast < 0.015 && eFast <= bestErr + 0.002) { bestErr = eFast; m = pFast; }\n"
+"    }\n"
+"    choice.write(half4(half2(m), half(bestErr), all(m == f0) ? 1.0h : 0.0h), gid);\n"
+"    return;\n"
+"  }\n"
+"  float ezRaw = p.step > 0.0 ? windowError(prev, cur, pix, float2(0.0), inv, p.step) : crossError(prev, cur, pix, float2(0.0), inv);\n"
+"  bool stillPix = f0Still || ezRaw < 0.055;\n"
+"  float ez = p.zeroWeight * ezRaw + p.margin;\n"
+"  float f0JumpPen = (stillPix && f0Huge) ? 0.04 : 0.0;\n"
+"  bestErr = f0Err + f0JumpPen;\n"
+"  if (ez < bestErr) { bestErr = ez; m = float2(0.0); }\n"
+"  for (int i = 1; i < 8; i++) {\n"
+"    if (!p.useBwd && i < 6 && (i & 1)) continue;\n"
+"    if (i == 6 && (!hasDistinctFast || (stillPix && any(abs(pFast) > 24.0)))) continue;\n"
+"    if (i == 7 && bestErr < 0.045) continue;\n"
+"    if (all(abs(cand[i] - f0) < p.same)) continue;\n"
+"    bool dup = false;\n"
+"    for (int j = 1; j < i; j++) {\n"
+"      if (!p.useBwd && j < 6 && (j & 1)) continue;\n"
+"      if (all(abs(cand[i] - cand[j]) < p.same)) { dup = true; break; }\n"
+"    }\n"
+"    if (dup) continue;\n"
+"    float eRaw = (i == 6) ? windowError(prev, cur, pix, cand[i], inv, 2.0)\n"
+"                          : (p.step > 0.0 ? windowError(prev, cur, pix, cand[i], inv, p.step) : crossError(prev, cur, pix, cand[i], inv));\n"
+"    // Penalize huge jumps (>48 px full-res) when a local stationary object (player / subtitles) matches reasonably.\n"
+"    float jumpPen = (stillPix && any(abs(cand[i]) > 24.0)) ? 0.04 : 0.0;\n"
+"    if (i == 6 && !(stillPix && any(abs(pFast) > 24.0)) && eRaw < 0.015 && hasDistinctFast && eRaw <= bestErr + 0.002 && !all(m == 0.0)) {\n"
+"      bestErr = eRaw; m = pFast;\n"
+"    } else if (eRaw + p.margin + jumpPen < bestErr) {\n"
+"      bestErr = eRaw + p.margin + jumpPen; m = cand[i];\n"
+"    }\n"
+"  }\n"
+"  // When a fast motion is still uncertain, test the slowest nearby block in fwdRaw (±2..3 blocks): rescues\n"
+"  // narrow foreground silhouettes (character head/arms) from being overwritten by a fast camera-turn background.\n"
+"  if (bestErr > 0.025 && any(abs(m) > 20.0)) {\n"
+"    float2 slowCand = m;\n"
+"    float slowLen = length(m);\n"
+"    const int2 noffs[4] = { int2(0, 2), int2(0, 3), int2(2, 0), int2(-2, 0) };\n"
+"    int2 fmax = int2(int(p.fieldW) - 1, int(p.fieldH) - 1);\n"
+"    for (int k = 0; k < 4; k++) {\n"
+"      float2 nv = float2(fwdRaw.read(uint2(clamp(pb + noffs[k], int2(0), fmax))).xy);\n"
+"      float nl = length(nv);\n"
+"      if (nl < slowLen - 8.0) { slowLen = nl; slowCand = nv; }\n"
+"    }\n"
+"    if (slowLen < length(m) - 8.0) {\n"
+"      float eSlow = windowError(prev, cur, pix, slowCand, inv, 2.0);\n"
+"      if (eSlow + p.margin < bestErr) { bestErr = eSlow + p.margin; m = slowCand; }\n"
+"    }\n"
+"  }\n"
+"  // In occlusion/disocclusion strips (nothing matched well bidirectionally), don't freeze the background to m=0\n"
+"  // when a moving background motion is present: keep pBest/f0 so fg_synth can pick the clean un-occluded side.\n"
+"  if (bestErr > 0.08 && all(m == 0.0) && ezRaw > 0.085 && any(abs(pBest) >= 0.5)) {\n"
+"    m = pBest;\n"
+"  }\n"
 "  choice.write(half4(half2(m), half(bestErr), all(m == f0) ? 1.0h : 0.0h), gid);\n"
 "}\n"
 "\n"
@@ -339,14 +575,18 @@ static NSString *const kShaderSource = @
 "  float2 pix = float2(gid) + 0.5;\n"
 "  float2 own = float2(src.read(gid).xy);\n"
 "  float2 best = float2(0.0);\n"
-"  float bestErr = cp.zeroWeight * windowError(prev, cur, pix, float2(0.0), inv, cp.step);\n"
-"  float e = windowError(prev, cur, pix, own, inv, cp.step) + 0.001;\n"
+"  float ezRaw = windowError(prev, cur, pix, float2(0.0), inv, cp.step);\n"
+"  bool stillPix = ezRaw < 0.085 || all(abs(own) < 4.0);\n"
+"  float bestErr = cp.zeroWeight * ezRaw;\n"
+"  float ownPen = (stillPix && length(own) > 18.0) ? 0.04 : 0.0;\n"
+"  float e = windowError(prev, cur, pix, own, inv, cp.step) + 0.001 + ownPen;\n"
 "  if (e < bestErr) { bestErr = e; best = own; }\n"
 "  int2 offs[8] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2), int2(5, 5), int2(-5, -5), int2(5, -5), int2(-5, 5) };\n"
 "  for (int i = 0; i < 8; i++) {\n"
 "    float2 m = float2(src.read(uint2(clamp(int2(gid) + offs[i], int2(0), size - 1))).xy);\n"
 "    if (all(m == own)) continue;\n"
-"    float c = windowError(prev, cur, pix, m, inv, cp.step) + 0.002;\n"
+"    float jumpPen = (stillPix && length(m) > 18.0) ? 0.04 : 0.0;\n"
+"    float c = windowError(prev, cur, pix, m, inv, cp.step) + 0.002 + jumpPen;\n"
 "    if (c < bestErr) { bestErr = c; best = m; }\n"
 "  }\n"
 "  dst.write(half4(half2(best), half(bestErr), 0.0h), gid);\n"
@@ -359,57 +599,105 @@ static NSString *const kShaderSource = @
 "// at least two of the four neighbours also unchanged, so one pixel matching by chance in a moving texture does not\n"
 "// count. Cheapest tests first: most of a moving picture changes, and most of a still one has no motion around it.\n"
 "// (Testing every motion the drawing tries, for every read, cost several times more.)\n"
-"kernel void fg_pin(texture2d<float, access::sample> prev [[texture(0)]],\n"
-"                   texture2d<float, access::sample> cur [[texture(1)]],\n"
+"inline half3 encodePinLinear(half3 c) {\n"
+"  // Exact sRGB OETF on [0..1] (keeps dark linear shadows sharp against over-pinning and normalizes\n"
+"  // 1-LSB sRGB white jitter to 1/255) smoothly joined (C1) to Weber-Fechner log for HDR > 1.\n"
+"  half3 x = max(c, 0.0h);\n"
+"  half3 srgb = select(x * 12.92h, 1.055h * pow(max(x, 1e-4h), half3(1.0h / 2.4h)) - 0.055h, x > 0.0031308h);\n"
+"  half3 hdr = 1.0h + 0.30h * log2(max(x, 1.0h));\n"
+"  return select(srgb, hdr, x > 1.0h);\n"
+"}\n"
+"inline half hdrDiff(half3 a, half3 b) {\n"
+"  // Exact linear L1 across all of SDR [0..1] (peak == 1.0h), scaling proportionally only for HDR > 1.0.\n"
+"  half peak = max(1.0h, 0.5h * (max(max(a.r, max(a.g, a.b)), 0.0h) + max(max(b.r, max(b.g, b.b)), 0.0h)));\n"
+"  return dot(abs(a - b), half3(1.0h)) / peak;\n"
+"}\n"
+"kernel void fg_clear_tiles(device uint *tiles [[buffer(0)]],\n"
+"                           constant uint &count [[buffer(1)]],\n"
+"                           uint gid [[thread_position_in_grid]]) {\n"
+"  if (gid < count) tiles[gid] = 0u;\n"
+"}\n"
+"kernel void fg_pin(texture2d<half, access::sample> prev [[texture(0)]],\n"
+"                   texture2d<half, access::sample> cur [[texture(1)]],\n"
 "                   texture2d<half, access::sample> fwd [[texture(2)]],\n"
 "                   texture2d<half, access::write> pin [[texture(3)]],\n"
 "                   constant SynthParams &p [[buffer(0)]],\n"
 "                   device uchar *tiles [[buffer(1)]],\n"
-"                   uint2 gid [[thread_position_in_grid]]) {\n"
-"  if (gid.x >= pin.get_width() || gid.y >= pin.get_height()) return;\n"
-"  float2 inv = 1.0 / float2(prev.get_width(), prev.get_height());\n"
-"  float2 pix = float2(gid) + 0.5;\n"
-"  float3 a = prev.sample(near, pix * inv).rgb, b = cur.sample(near, pix * inv).rgb;\n"
-"  float d0 = dot(abs(a - b), float3(1.0));\n"
+"                   uint2 gid [[thread_position_in_grid]],\n"
+"                   uint lane [[thread_index_in_simdgroup]]) {\n"
+"  uint w = pin.get_width(), h = pin.get_height();\n"
 "  bool hit = false;\n"
-"  if (d0 <= 0.01) {\n"
-"    float2 uv = pix / p.vectorScale * p.fieldUV;\n"
-"    float2 blk = float2(1.0 / float(fwd.get_width()), 1.0 / float(fwd.get_height()));\n"
-"    const float2 fo[5] = { float2(0, 0), float2(2, 0), float2(-2, 0), float2(0, 2), float2(0, -2) };\n"
-"    float2 ms[5];\n"
-"    int n = 0;\n"
-"    for (int i = 0; i < 5; i++) {\n"
-"      float2 m = float2(fwd.sample(lin, uv + fo[i] * blk).xy) * p.vectorScale;\n"
-"      if (any(abs(m) >= 0.5)) ms[n++] = m;\n"
-"    }\n"
-"    if (n > 0) {\n"
-"      int same = 0;\n"
-"      const float2 o[4] = { float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1) };\n"
-"      for (int i = 0; i < 4; i++)\n"
-"        same += dot(abs(prev.sample(near, (pix + o[i]) * inv).rgb - cur.sample(near, (pix + o[i]) * inv).rgb), float3(1.0)) <= 0.01 ? 1 : 0;\n"
-"      for (int i = 0; i < n && same >= 2 && !hit; i++) {\n"
-"        // Looked for along the motion a second step out: a thin bar lying along a slow motion still matches itself\n"
-"        // one step away. (Not further: four steps out, the plain panes of a sunlit window were pinned all over, for\n"
-"        // the bars found that far along, and the bars passing over them were wiped out.)\n"
-"        float2 step = ms[i] * max(1.0, 3.0 / length(ms[i]));\n"
-"        float dm = 0.0;\n"
-"        for (int k = 1; k <= (same >= 3 ? p.pinSteps : 1) && dm < 0.1; k++)\n"
-"          dm = max(dm, max(dot(abs(prev.sample(lin, (pix - float(k) * step) * inv).rgb - b), float3(1.0)),\n"
-"                           dot(abs(a - cur.sample(lin, (pix + float(k) * step) * inv).rgb), float3(1.0))));\n"
-"        hit = dm >= 0.1 && d0 <= 0.5 * dm;\n"
+"  if (gid.x < w && gid.y < h) {\n"
+"    half3 a = prev.read(gid).rgb, b = cur.read(gid).rgb;\n"
+"    half3 pa = p.isLinear ? encodePinLinear(a) : a;\n"
+"    half3 pb = p.isLinear ? encodePinLinear(b) : b;\n"
+"    half d0 = dot(abs(pa - pb), half3(1.0h));\n"
+"    half thresh = p.isLinear ? 0.014h : 0.01h;\n"
+"    if (d0 <= thresh) {\n"
+"      float2 inv = 1.0 / float2(w, h);\n"
+"      float2 pix = float2(gid) + 0.5;\n"
+"      float2 uv = pix / p.vectorScale * p.fieldUV;\n"
+"      float2 blk = float2(1.0 / float(fwd.get_width()), 1.0 / float(fwd.get_height()));\n"
+"      const float2 fo[5] = { float2(0, 0), float2(2, 0), float2(-2, 0), float2(0, 2), float2(0, -2) };\n"
+"      float2 ms[5];\n"
+"      int n = 0;\n"
+"      for (int i = 0; i < 5; i++) {\n"
+"        float2 m = float2(fwd.sample(lin, uv + fo[i] * blk).xy) * p.vectorScale;\n"
+"        if (any(abs(m) >= 0.5)) ms[n++] = m;\n"
+"      }\n"
+"      if (n > 0) {\n"
+"        int cardSame = 0;\n"
+"        int2 sz = int2(int(w), int(h));\n"
+"        const int2 card[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };\n"
+"        for (int i = 0; i < 4; i++) {\n"
+"          uint2 np = uint2(clamp(int2(gid) + card[i], int2(0), sz - 1));\n"
+"          half3 na = prev.read(np).rgb, nb = cur.read(np).rgb;\n"
+"          if (p.isLinear) { na = encodePinLinear(na); nb = encodePinLinear(nb); }\n"
+"          cardSame += dot(abs(na - nb), half3(1.0h)) <= thresh ? 1 : 0;\n"
+"        }\n"
+"        int diagSame = 0;\n"
+"        if (cardSame < 2) {\n"
+"          // Check 4 diagonal neighbors separately for thin 1-px diagonal strokes (keeps >=50% match fraction).\n"
+"          const int2 diag[4] = { int2(1, 1), int2(-1, -1), int2(1, -1), int2(-1, 1) };\n"
+"          for (int i = 0; i < 4; i++) {\n"
+"            uint2 np = uint2(clamp(int2(gid) + diag[i], int2(0), sz - 1));\n"
+"            half3 na = prev.read(np).rgb, nb = cur.read(np).rgb;\n"
+"            if (p.isLinear) { na = encodePinLinear(na); nb = encodePinLinear(nb); }\n"
+"            diagSame += dot(abs(na - nb), half3(1.0h)) <= thresh ? 1 : 0;\n"
+"          }\n"
+"        }\n"
+"        bool enoughNeighbors = cardSame >= 2 || diagSame >= 2;\n"
+"        for (int i = 0; i < n && enoughNeighbors && !hit; i++) {\n"
+"          float2 step = ms[i] * max(1.0, 3.0 / length(ms[i]));\n"
+"          half dm = 0.0h;\n"
+"          for (int k = 1; k <= (cardSame >= 3 ? p.pinSteps : 1) && dm < 0.1h; k++) {\n"
+"            half3 sa = prev.sample(lin, (pix - float(k) * step) * inv).rgb;\n"
+"            half3 sb = cur.sample(lin, (pix + float(k) * step) * inv).rgb;\n"
+"            if (p.isLinear) { sa = encodePinLinear(sa); sb = encodePinLinear(sb); }\n"
+"            dm = max(dm, max(dot(abs(sa - pb), half3(1.0h)), dot(abs(pa - sb), half3(1.0h))));\n"
+"          }\n"
+"          hit = dm >= 0.1h && d0 <= 0.5h * dm;\n"
+"        }\n"
 "      }\n"
 "    }\n"
+"    pin.write(half4(hit ? 1.0h : 0.0h), gid);\n"
 "  }\n"
-"  pin.write(half4(hit ? 1.0h : 0.0h), gid);\n"
-"  // And per 16x16 tile (cleared to 0 before), whether any pixel in it or on its border is pinned: most of a picture\n"
-"  // has none near, and the drawing then skips the per-pixel lookups.\n"
-"  if (hit) {\n"
-"    int2 tw = int2((pin.get_width() + 15) / 16, (pin.get_height() + 15) / 16);\n"
-"    for (int dy = -1; dy <= 1; dy++)\n"
-"      for (int dx = -1; dx <= 1; dx++) {\n"
-"        int2 t = (int2(gid) + int2(dx, dy)) / 16;\n"
-"        if (all(int2(gid) + int2(dx, dy) >= 0) && all(t < tw)) tiles[t.y * tw.x + t.x] = 1;\n"
-"      }\n"
+"  // Barrier-free SIMD reduction for the 16x16 tile flag (each 8x8 threadgroup lies within one 16x16 tile).\n"
+"  bool anyHit = simd_any(hit);\n"
+"  if (anyHit) {\n"
+"    int2 tw = int2((int(w) + 15) / 16, (int(h) + 15) / 16);\n"
+"    if (lane == 0 && gid.x < w && gid.y < h) {\n"
+"      int2 t = int2(gid) / 16;\n"
+"      tiles[t.y * tw.x + t.x] = 1;\n"
+"    }\n"
+"    if (hit && ((gid.x & 15u) == 0u || (gid.x & 15u) == 15u || (gid.y & 15u) == 0u || (gid.y & 15u) == 15u)) {\n"
+"      for (int dy = -1; dy <= 1; dy++)\n"
+"        for (int dx = -1; dx <= 1; dx++) {\n"
+"          int2 np = int2(gid) + int2(dx, dy);\n"
+"          int2 t = np / 16;\n"
+"          if (all(np >= 0) && all(t < tw)) tiles[t.y * tw.x + t.x] = 1;\n"
+"        }\n"
+"    }\n"
 "  }\n"
 "}\n"
 "\n"
@@ -422,6 +710,20 @@ static NSString *const kShaderSource = @
 "static bool pinnedNear(texture2d<half, access::sample> pin, const device uchar *tiles, float2 pos, float2 inv) {\n"
 "  return pinTile(tiles, pin, pos) && any(pin.gather(near, pos * inv) > 0.5h);\n"
 "}\n"
+"inline float curMotionError(texture2d<half, access::sample> bwdRaw, const device uint *projCur,\n"
+"                            float2 posB, float2 m, bool prevReliable, float errA, constant SynthParams &p, int2 fsz) {\n"
+"  if (p.useBwd) {\n"
+"    float2 mCur = -float2(bwdRaw.sample(near, (posB / p.vectorScale) * p.bwdUV).xy) * p.bwdScale * p.vectorScale;\n"
+"    return length(mCur - m);\n"
+"  }\n"
+"  int2 cb = clamp(int2(posB / p.vectorScale) / 8, int2(0), fsz - 1);\n"
+"  uint pkCur = projCur[uint(cb.y * fsz.x + cb.x)];\n"
+"  if (pkCur != 0u) return length(unpackMotion(pkCur) * p.vectorScale - m);\n"
+"  // Missing projCur means either a genuine disocclusion (posA belonged to another reliably-tracked surface)\n"
+"  // or a discarded high-error block: only favor cur when posA is reliably moving differently, else stay high\n"
+"  // so occlusion picks prev and broken flow falls through to the min(errA, errB) > 25 fallback.\n"
+"  return (prevReliable && errA > 8.0) ? 8.0 : 32.0;\n"
+"}\n"
 "\n"
 "struct VOut { float4 pos [[position]]; float2 uv; };\n"
 "vertex VOut fg_vertex(uint vid [[vertex_id]]) {\n"
@@ -429,28 +731,30 @@ static NSString *const kShaderSource = @
 "  VOut o; o.pos = float4(p * float2(2, -2) + float2(-1, 1), 0, 1); o.uv = p; return o;\n"
 "}\n"
 "// Drawn straight into the picture that goes to the screen (a render pass, so sRGB and other formats come out right).\n"
-"fragment float4 fg_synth(VOut in [[stage_in]],\n"
-"                         texture2d<float, access::sample> prev [[texture(0)]],\n"
-"                         texture2d<float, access::sample> cur [[texture(1)]],\n"
-"                         texture2d<half, access::read> choice [[texture(2)]],\n"
-"                         texture2d<half, access::sample> fwd [[texture(3)]],\n"
-"                         texture2d<half, access::sample> pin [[texture(4)]],\n"
-"                         constant SynthParams &p [[buffer(0)]],\n"
-"                         const device uchar *tiles [[buffer(1)]]) {\n"
+"fragment half4 fg_synth(VOut in [[stage_in]],\n"
+"                        texture2d<half, access::sample> prev [[texture(0)]],\n"
+"                        texture2d<half, access::sample> cur [[texture(1)]],\n"
+"                        texture2d<half, access::read> choice [[texture(2)]],\n"
+"                        texture2d<half, access::sample> fwd [[texture(3)]],\n"
+"                        texture2d<half, access::sample> pin [[texture(4)]],\n"
+"                        texture2d<half, access::sample> fwdRaw [[texture(5)]],\n"
+"                        texture2d<half, access::sample> bwdRaw [[texture(6)]],\n"
+"                        constant SynthParams &p [[buffer(0)]],\n"
+"                        const device uchar *tiles [[buffer(1)]],\n"
+"                        const device uint *projCur [[buffer(2)]],\n"
+"                        const device float *cutFlag [[buffer(3)]]) {\n"
 "  float2 inv = 1.0 / float2(prev.get_width(), prev.get_height());\n"
 "  float2 pix = in.pos.xy;\n"
-"  // Past the game's frame (low delay: phase above 1): this frame moved on along its motion, the frame after it\n"
-"  // predicted. Something standing still here (a HUD) stays. Everything else follows a smooth motion field: the\n"
-"  // forward motion of blocks, read with filtering between them and blurred over three blocks each way, so the\n"
-"  // picture shifts and turns as a whole instead of breaking into blocks (per-pixel motion, followed this far past\n"
-"  // the frame, tore it apart). What is here at phase 1 + t was at x - (1 + t) v in the previous frame (the field is\n"
-"  // indexed there), found by following the field back a few times; this frame is read at x - t v.\n"
+"  // Global scene cut: never warp/ghost across unrelated scenes.\n"
+"  if (cutFlag[0] > 0.5) {\n"
+"    return (p.phase < 0.5 ? prev : cur).sample(lin, pix * inv, level(0));\n"
+"  }\n"
 "  if (p.phase > 1.0) {\n"
 "    float t = p.phase - 1.0;\n"
 "    int2 csz = int2(choice.get_width(), choice.get_height());\n"
 "    half4 here = choice.read(uint2(clamp(int2(pix / p.vectorScale), int2(0), csz - 1)));\n"
-"    float4 c0 = cur.sample(lin, pix * inv);\n"
-"    if (all(here.xy == 0.0h) && dot(abs(prev.sample(lin, pix * inv).rgb - c0.rgb), float3(1.0)) < 0.06) return c0;\n"
+"    half4 c0 = cur.sample(lin, pix * inv);\n"
+"    if (all(here.xy == 0.0h) && hdrDiff(prev.sample(lin, pix * inv).rgb, c0.rgb) < 0.06h) return c0;\n"
 "    float2 blk = float2(1.0 / float(fwd.get_width()), 1.0 / float(fwd.get_height()));\n"
 "    float2 v = 0.0;\n"
 "    for (int k = 0; k < 4; k++) {\n"
@@ -461,80 +765,189 @@ static NSString *const kShaderSource = @
 "          sum += float2(fwd.sample(lin, uv + float2(dx, dy) * blk).xy) * float((2 - abs(dx)) * (2 - abs(dy)));\n"
 "      v = sum / 16.0 * p.vectorScale;\n"
 "    }\n"
-"    // A HUD pixel stays where it is. Where the motion would carry one here: this pixel as it is, if it did not\n"
-"    // change (inside a plain HUD bar, whose motion can't be told), else what was behind it a frame earlier, unless\n"
-"    // that is the HUD again.\n"
 "    if ((pinTile(tiles, pin, pix) && pin.read(uint2(pix)).x > 0.5h)) return c0;\n"
-"    // Coming in from beyond the picture's edge: nothing to show yet; this frame's own pixel, not the edge stretched.\n"
 "    float2 src = (pix - t * v) * inv;\n"
 "    if (any(src < 0.0) || any(src > 1.0)) return c0;\n"
 "    if (pinnedNear(pin, tiles, pix - t * v, inv)) {\n"
 "      float2 behind = (pix - (1.0 + t) * v) * inv;\n"
-"      bool unchanged = dot(abs(prev.sample(lin, pix * inv).rgb - c0.rgb), float3(1.0)) < 0.04;\n"
+"      bool unchanged = hdrDiff(prev.sample(lin, pix * inv).rgb, c0.rgb) < 0.04h;\n"
 "      bool off = any(behind < 0.0) || any(behind > 1.0);\n"
 "      return (unchanged || off || pinnedNear(pin, tiles, pix - (1.0 + t) * v, inv)) ? c0 : prev.sample(lin, behind);\n"
 "    }\n"
 "    return cur.sample(lin, src);\n"
 "  }\n"
-"  // The four motions around this pixel (a motion is measured per 4x4 or 2x2 block of pixels), each weighted by\n"
-"  // how near it is and how well the two frames agree along it here, at full size: edges between motions follow\n"
-"  // the picture instead of the blocks, and no block's motion is cut off at its border.\n"
 "  int2 csize = int2(choice.get_width(), choice.get_height());\n"
 "  float2 cp = pix / p.vectorScale - 0.5;\n"
 "  int2 c0 = int2(floor(cp));\n"
 "  float2 fr = cp - float2(c0);\n"
-"  float3 sum = 0.0; float wsum = 0.0, alpha = 1.0;\n"
+"  half3 sum = 0.0h; half wsum = 0.0h, alpha = 1.0h;\n"
 "  bool pinnedHere = pinTile(tiles, pin, pix) && pin.read(uint2(pix)).x > 0.5h;\n"
 "  half4 q0 = choice.read(uint2(clamp(c0, int2(0), csize - 1))), q1 = choice.read(uint2(clamp(c0 + int2(1, 0), int2(0), csize - 1)));\n"
 "  half4 q2 = choice.read(uint2(clamp(c0 + int2(0, 1), int2(0), csize - 1))), q3 = choice.read(uint2(clamp(c0 + int2(1, 1), int2(0), csize - 1)));\n"
-"  // Most of a picture moves as one, or nearly: a camera turn or a walk forward gives every place a slightly\n"
-"  // different motion. Where the four are within p.spread pixels of each other, or all four kept the smooth motion\n"
-"  // field (however fast it turns from one to the next, as on the slope between two blocks that move differently),\n"
-"  // the motion between the four is followed, once: what the four pictures blended come to, sharper, at a quarter of\n"
-"  // the reads. Drawn four times wherever they differed at all, real game frames cost more than twice as much.\n"
+"  // Never merge divergent motions across a silhouette boundary even if all four kept the smooth field.\n"
 "  float2 lo = float2(min(min(q0.xy, q1.xy), min(q2.xy, q3.xy))), hi = float2(max(max(q0.xy, q1.xy), max(q2.xy, q3.xy)));\n"
-"  bool together = all((hi - lo) * p.vectorScale <= p.spread) || min(min(q0.w, q1.w), min(q2.w, q3.w)) > 0.5h;\n"
-"  float4 between = mix(mix(float4(q0), float4(q1), fr.x), mix(float4(q2), float4(q3), fr.x), fr.y);\n"
-"  int count = together ? 1 : 4;\n"
-"  for (int i = 0; i < count; i++) {\n"
-"    int2 o = int2(i & 1, i >> 1);\n"
-"    float near = (o.x ? fr.x : 1.0 - fr.x) * (o.y ? fr.y : 1.0 - fr.y) + 0.001;\n"
-"    float4 ch = together ? between : float4(i == 0 ? q0 : i == 1 ? q1 : i == 2 ? q2 : q3);\n"
+"  float maxSpread = min(min(q0.w, q1.w), min(q2.w, q3.w)) > 0.5h ? max(p.spread, 4.0) : p.spread;\n"
+"  int2 fsz = int2(int(p.fieldW), int(p.fieldH));\n"
+"  half hPhase = half(p.phase);\n"
+"  if (all((hi - lo) * p.vectorScale <= maxSpread)) {\n"
+"    float4 ch = mix(mix(float4(q0), float4(q1), fr.x), mix(float4(q2), float4(q3), fr.x), fr.y);\n"
 "    float2 m = ch.xy * p.vectorScale;\n"
-"    float2 ua = (pix - p.phase * m) * inv, ub = (pix + (1.0 - p.phase) * m) * inv;\n"
-"    float4 a = prev.sample(lin, ua, level(0));\n"
-"    float4 b = cur.sample(lin, ub, level(0));\n"
-"    alpha = b.a;\n"
-"    // A HUD pixel read along the motion would be carried off it: that side is left out. Both, and the two reads\n"
-"    // differ: this pixel as it is. (Not when they agree: then it is one thing in both frames. A sunlit window's\n"
-"    // panes look pinned next to its moving bars, and the bars left a grey copy of themselves.)\n"
-"    bool aPin = pinnedNear(pin, tiles, pix - p.phase * m, inv), bPin = pinnedNear(pin, tiles, pix + (1.0 - p.phase) * m, inv);\n"
+"    float2 posA = pix - p.phase * m, posB = pix + (1.0 - p.phase) * m;\n"
+"    float2 ua = posA * inv, ub = posB * inv;\n"
+"    half4 a = prev.sample(lin, ua, level(0));\n"
+"    half4 b = cur.sample(lin, ub, level(0));\n"
+"    bool aPin = pinnedNear(pin, tiles, posA, inv), bPin = pinnedNear(pin, tiles, posB, inv);\n"
 "    bool inPlace = pinnedHere && any(m != 0.0);\n"
-"    if (aPin && bPin) inPlace = inPlace || dot(abs(a.rgb - b.rgb), float3(1.0)) >= p.agree;\n"
+"    if (aPin && bPin) inPlace = inPlace || hdrDiff(a.rgb, b.rgb) >= half(p.agree);\n"
 "    else if (aPin) a = b;\n"
 "    else if (bPin) b = a;\n"
-"    float3 c = mix(a.rgb, b.rgb, p.phase);\n"
-"    // Where one side lies off the picture (entering or leaving it), the other side alone.\n"
+"    half3 c = mix(a.rgb, b.rgb, hPhase);\n"
 "    bool aOff = any(ua < 0.0) || any(ua > 1.0), bOff = any(ub < 0.0) || any(ub > 1.0);\n"
-"    if (aOff != bOff) c = aOff ? b.rgb : a.rgb;\n"
-"    // A pinned pixel stays put. (Any pixel the same in both frames where it is, and less alike along the motion,\n"
-"    // used to stay put as well: that wiped out thin things moving across a plain background, which is the same in\n"
-"    // both frames where the thing is halfway. One real frame in twelve lost 5 dB to it.)\n"
-"    if (inPlace) c = mix(prev.sample(lin, pix * inv, level(0)).rgb, cur.sample(lin, pix * inv, level(0)).rgb, p.phase);\n"
-"    // Nothing matches along it (something appearing or a cut): this frame's side alone.\n"
-"    else if (ch.z > p.errLimit && aOff == bOff) c = b.rgb;\n"
-"    sum += near * c; wsum += near;\n"
+"    if (aOff != bOff) {\n"
+"      if (bOff) {\n"
+"        c = a.rgb;\n"
+"        if (any(abs(m) > 6.0)) {\n"
+"          half stillA = hdrDiff(a.rgb, cur.sample(lin, ua, level(0)).rgb);\n"
+"          if (stillA < 0.16h) c = cur.sample(lin, pix * inv, level(0)).rgb;\n"
+"        }\n"
+"      } else {\n"
+"        c = b.rgb;\n"
+"        if (any(abs(m) > 6.0)) {\n"
+"          half stillB = hdrDiff(b.rgb, prev.sample(lin, ub, level(0)).rgb);\n"
+"          if (stillB < 0.16h) c = prev.sample(lin, pix * inv, level(0)).rgb;\n"
+"        }\n"
+"      }\n"
+"    } else if (inPlace) {\n"
+"      c = mix(prev.sample(lin, pix * inv, level(0)).rgb, cur.sample(lin, pix * inv, level(0)).rgb, hPhase);\n"
+"    } else {\n"
+"      half absDiff = dot(abs(a.rgb - b.rgb), half3(1.0h));\n"
+"      half normDiff = absDiff <= 0.14h ? absDiff : absDiff / max(1.0h, 0.5h * (dot(max(a.rgb, 0.0h), half3(1.0h)) + dot(max(b.rgb, 0.0h), half3(1.0h))));\n"
+"      if (normDiff > 0.10h || ch.z > p.errLimit) {\n"
+"        bool resolved = false;\n"
+"        if (normDiff > 0.12h && any(abs(m) > 6.0)) {\n"
+"          half stillA = hdrDiff(a.rgb, cur.sample(lin, ua, level(0)).rgb);\n"
+"          half stillB = hdrDiff(b.rgb, prev.sample(lin, ub, level(0)).rgb);\n"
+"          bool aStatic = stillA < 0.10h;\n"
+"          bool bStatic = stillB < 0.10h;\n"
+"          if (aStatic != bStatic) {\n"
+"            c = aStatic ? b.rgb : a.rgb;\n"
+"            resolved = true;\n"
+"          }\n"
+"        }\n"
+"        if (!resolved && (normDiff > 0.14h || ch.z > p.errLimit)) {\n"
+"          int2 pbA = clamp(int2(posA / p.vectorScale) / 8, int2(0), fsz - 1);\n"
+"          half4 rawA = fwdRaw.read(uint2(pbA));\n"
+"          bool prevReliable = float(rawA.z) < 0.08;\n"
+"          float2 mPrev = float2(rawA.xy) * p.vectorScale;\n"
+"          float errA = length(mPrev - m);\n"
+"          float errB = curMotionError(bwdRaw, projCur, posB, m, prevReliable, errA, p, fsz);\n"
+"          float bias = errA - errB;\n"
+"          if (bias > 4.0 && errB < 28.0) c = mix(c, b.rgb, half(saturate((bias - 4.0) / 8.0)));\n"
+"          else if (bias < -4.0 && errA < 28.0) c = mix(c, a.rgb, half(saturate((-bias - 4.0) / 8.0)));\n"
+"          else if (min(errA, errB) > 25.0 || ch.z > p.errLimit) {\n"
+"            float failW = saturate((float(normDiff) - 0.16) / 0.22) * max(saturate((min(errA, errB) - 20.0) / 25.0), saturate((ch.z - p.errLimit) / 0.08));\n"
+"            if (failW > 0.01) {\n"
+"              half3 fb = mix(prev.sample(lin, pix * inv, level(0)).rgb, cur.sample(lin, pix * inv, level(0)).rgb, hPhase);\n"
+"              c = mix(c, fb, half(failW * 0.9));\n"
+"            } else {\n"
+"              c = p.phase < 0.5 ? a.rgb : b.rgb;\n"
+"            }\n"
+"          }\n"
+"        }\n"
+"      }\n"
+"    }\n"
+"    return half4(c, b.a);\n"
 "  }\n"
-"  return float4(sum / max(wsum, 1e-6), alpha);\n"
+"  for (int i = 0; i < 4; i++) {\n"
+"    int2 o = int2(i & 1, i >> 1);\n"
+"    half nearW = half((o.x ? fr.x : 1.0 - fr.x) * (o.y ? fr.y : 1.0 - fr.y) + 0.001);\n"
+"    float4 ch = float4(i == 0 ? q0 : i == 1 ? q1 : i == 2 ? q2 : q3);\n"
+"    float2 m = ch.xy * p.vectorScale;\n"
+"    float2 posA = pix - p.phase * m, posB = pix + (1.0 - p.phase) * m;\n"
+"    float2 ua = posA * inv, ub = posB * inv;\n"
+"    half4 a = prev.sample(lin, ua, level(0));\n"
+"    half4 b = cur.sample(lin, ub, level(0));\n"
+"    alpha = b.a;\n"
+"    bool aPin = pinnedNear(pin, tiles, posA, inv), bPin = pinnedNear(pin, tiles, posB, inv);\n"
+"    bool inPlace = pinnedHere && any(m != 0.0);\n"
+"    if (aPin && bPin) inPlace = inPlace || hdrDiff(a.rgb, b.rgb) >= half(p.agree);\n"
+"    else if (aPin) a = b;\n"
+"    else if (bPin) b = a;\n"
+"    half3 c = mix(a.rgb, b.rgb, hPhase);\n"
+"    bool aOff = any(ua < 0.0) || any(ua > 1.0), bOff = any(ub < 0.0) || any(ub > 1.0);\n"
+"    half absDiff = dot(abs(a.rgb - b.rgb), half3(1.0h));\n"
+"    half normDiff = absDiff <= 0.14h ? absDiff : absDiff / max(1.0h, 0.5h * (dot(max(a.rgb, 0.0h), half3(1.0h)) + dot(max(b.rgb, 0.0h), half3(1.0h))));\n"
+"    half candErr = normDiff;\n"
+"    if (aOff != bOff) {\n"
+"      if (bOff) {\n"
+"        c = a.rgb;\n"
+"        candErr = half(ch.z);\n"
+"        if (any(abs(m) > 6.0)) {\n"
+"          half stillA = hdrDiff(a.rgb, cur.sample(lin, ua, level(0)).rgb);\n"
+"          if (stillA < 0.16h) { c = cur.sample(lin, pix * inv, level(0)).rgb; candErr = 0.25h; }\n"
+"        }\n"
+"      } else {\n"
+"        c = b.rgb;\n"
+"        candErr = half(ch.z);\n"
+"        if (any(abs(m) > 6.0)) {\n"
+"          half stillB = hdrDiff(b.rgb, prev.sample(lin, ub, level(0)).rgb);\n"
+"          if (stillB < 0.16h) { c = prev.sample(lin, pix * inv, level(0)).rgb; candErr = 0.25h; }\n"
+"        }\n"
+"      }\n"
+"    } else if (inPlace) {\n"
+"      c = mix(prev.sample(lin, pix * inv, level(0)).rgb, cur.sample(lin, pix * inv, level(0)).rgb, hPhase);\n"
+"      candErr = 0.0h;\n"
+"    } else if (normDiff > 0.10h || ch.z > p.errLimit) {\n"
+"      bool resolved = false;\n"
+"      if (normDiff > 0.12h && any(abs(m) > 6.0)) {\n"
+"        half stillA = hdrDiff(a.rgb, cur.sample(lin, ua, level(0)).rgb);\n"
+"        half stillB = hdrDiff(b.rgb, prev.sample(lin, ub, level(0)).rgb);\n"
+"        bool aStatic = stillA < 0.10h;\n"
+"        bool bStatic = stillB < 0.10h;\n"
+"        if (aStatic != bStatic) {\n"
+"          c = aStatic ? b.rgb : a.rgb;\n"
+"          candErr = min(normDiff, 0.20h);\n"
+"          resolved = true;\n"
+"        }\n"
+"      }\n"
+"      if (!resolved && (normDiff > 0.14h || ch.z > p.errLimit)) {\n"
+"        int2 pbA = clamp(int2(posA / p.vectorScale) / 8, int2(0), fsz - 1);\n"
+"        half4 rawA = fwdRaw.read(uint2(pbA));\n"
+"        bool prevReliable = float(rawA.z) < 0.08;\n"
+"        float2 mPrev = float2(rawA.xy) * p.vectorScale;\n"
+"        float errA = length(mPrev - m);\n"
+"        float errB = curMotionError(bwdRaw, projCur, posB, m, prevReliable, errA, p, fsz);\n"
+"        float bias = errA - errB;\n"
+"        if (bias > 4.0 && errB < 28.0) {\n"
+"          c = mix(c, b.rgb, half(saturate((bias - 4.0) / 8.0)));\n"
+"          candErr = min(normDiff, 0.25h);\n"
+"        } else if (bias < -4.0 && errA < 28.0) {\n"
+"          c = mix(c, a.rgb, half(saturate((-bias - 4.0) / 8.0)));\n"
+"          candErr = min(normDiff, 0.25h);\n"
+"        } else if (min(errA, errB) > 25.0 || ch.z > p.errLimit) {\n"
+"          float failW = saturate((float(normDiff) - 0.16) / 0.22) * max(saturate((min(errA, errB) - 20.0) / 25.0), saturate((ch.z - p.errLimit) / 0.08));\n"
+"          if (failW > 0.01) {\n"
+"            half3 fb = mix(prev.sample(lin, pix * inv, level(0)).rgb, cur.sample(lin, pix * inv, level(0)).rgb, hPhase);\n"
+"            c = mix(c, fb, half(failW * 0.9));\n"
+"          } else {\n"
+"            c = p.phase < 0.5 ? a.rgb : b.rgb;\n"
+"          }\n"
+"        }\n"
+"      }\n"
+"    }\n"
+"    half w = nearW / (0.02h + candErr * candErr * 16.0h + half(ch.z) * 1.5h);\n"
+"    sum += w * c; wsum += w;\n"
+"  }\n"
+"  return half4(sum / max(wsum, 1e-4h), alpha);\n"
 "}\n"
 "\n"
-"fragment float4 fg_copy(VOut in [[stage_in]], texture2d<float, access::sample> src [[texture(0)]]) {\n"
+"fragment half4 fg_copy(VOut in [[stage_in]], texture2d<half, access::sample> src [[texture(0)]]) {\n"
 "  return src.sample(lin, in.uv);\n"
 "}\n";
 
-typedef struct { int32_t radius; int32_t hasCoarse; float lambda; int32_t subpixel; int32_t stride; int32_t propagate; int32_t temporal; int32_t level; float exact; int32_t fewer; } SearchParams;
-typedef struct { float fieldUV[2]; float bwdUV[2]; float bwdScale; float zeroWeight; float step; int32_t useBwd; float margin; float same; } ChooseParams;
-typedef struct { float vectorScale; float errLimit; float agree; float phase; float fieldUV[2]; float spread; int32_t pinSteps; } SynthParams;
+typedef struct { int32_t radius; int32_t hasCoarse; float lambda; int32_t subpixel; int32_t stride; int32_t propagate; int32_t temporal; int32_t level; float exact; int32_t fewer; float wideErr; int32_t wideRange; } SearchParams;
+typedef struct { float fieldUV[2]; float bwdUV[2]; float bwdScale; float zeroWeight; float step; int32_t useBwd; float margin; float same; uint32_t fieldW; uint32_t fieldH; } ChooseParams;
+typedef struct { float vectorScale; float errLimit; float agree; float phase; float fieldUV[2]; float bwdUV[2]; float bwdScale; float spread; int32_t pinSteps; uint32_t fieldW; uint32_t fieldH; int32_t useBwd; int32_t isLinear; int32_t _pad; } SynthParams;
 
 // MARK: - Shared GPU state
 
@@ -542,7 +955,7 @@ typedef struct { float vectorScale; float errLimit; float agree; float phase; fl
 @property(nonatomic) id<MTLDevice> device;
 @property(nonatomic) id<MTLCommandQueue> queue;  // ours, for our work on each frame
 @property(nonatomic) id<MTLCommandQueue> showQueue;  // ours, for showing frames: never behind a frame still waiting for the game
-@property(nonatomic) id<MTLComputePipelineState> luma, down, search, median, choose, refine, pin;
+@property(nonatomic) id<MTLComputePipelineState> luma, down, search, median, clearProj, project, scenecut, choose, refine, clearTiles, pin;
 @property(nonatomic) id<MTLFunction> vertexFn, blitFn, synthFn;
 @property(nonatomic) NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pipelineByFormat, *synthByFormat;
 @end
@@ -584,15 +997,19 @@ static FGPipelines *pipelinesFor(id<MTLDevice> device) {
         p.down = make(@"fg_down");
         p.search = make(@"fg_search");
         p.median = make(@"fg_median");
+        p.clearProj = make(@"fg_clear_proj");
+        p.project = make(@"fg_project");
+        p.scenecut = make(@"fg_scenecut");
         p.choose = make(@"fg_choose");
         p.refine = make(@"fg_refine");
+        p.clearTiles = make(@"fg_clear_tiles");
         p.pin = make(@"fg_pin");
         p.vertexFn = [library newFunctionWithName:@"fg_vertex"];
         p.blitFn = [library newFunctionWithName:@"fg_copy"];
         p.synthFn = [library newFunctionWithName:@"fg_synth"];
         p.pipelineByFormat = [NSMutableDictionary new];
         p.synthByFormat = [NSMutableDictionary new];
-        if (!p.queue || !p.showQueue || !p.luma || !p.down || !p.search || !p.median || !p.choose || !p.refine || !p.pin || !p.vertexFn || !p.blitFn || !p.synthFn) return nil;
+        if (!p.queue || !p.showQueue || !p.luma || !p.down || !p.search || !p.median || !p.clearProj || !p.project || !p.scenecut || !p.choose || !p.refine || !p.clearTiles || !p.pin || !p.vertexFn || !p.blitFn || !p.synthFn) return nil;
         cached = p;
         return p;
     } @finally {
@@ -631,29 +1048,33 @@ static id<MTLRenderPipelineState> copyPipeline(FGPipelines *p, MTLPixelFormat fo
 // Game frames and made frames, each in a texture of ours: waiting to be shown (see showSlot), and the newest game
 // frame kept as the next frame's "previous" (it was copied a second time for that before: one whole-picture copy
 // less per frame).
-enum { kSlots = 9 };  // (two made frames per game frame keep more waiting at once)
+enum { kInitialSlots = 4, kSlots = 12 };  // start small for 16 GB unified memory; grow lazily up to kSlots on demand
 
 @interface FGFrames : NSObject {
   @public
     _Atomic bool slotBusy[kSlots];  // waiting to be shown
     _Atomic bool slotKept[kSlots];  // the previous game frame
+    id<MTLTexture> slotTex[kSlots]; // lazily allocated on presenterQueue up to kSlots
 }
-@property(nonatomic) NSArray<id<MTLTexture>> *slots;
+@property(nonatomic) id<MTLDevice> device;
+@property(nonatomic) int allocatedSlots;
+@property(nonatomic) CFTimeInterval lastHighSlotUse;
 @property(nonatomic) NSUInteger width, height;
 @property(nonatomic) MTLPixelFormat format;
-@property(nonatomic) id<MTLTexture> history;   // the previous frame, as shown: one of `slots`
+@property(nonatomic) id<MTLTexture> history;   // the previous frame, as shown: one of `slotTex`
 @property(nonatomic) int historySlot;  // which, or -1
 @property(nonatomic) NSArray<id<MTLTexture>> *prevPyramid, *curPyramid;
-@property(nonatomic) NSMutableArray<id<MTLTexture>> *fwd, *bwd;  // motion fields per level
+@property(nonatomic) NSMutableArray<id<MTLTexture>> *fwd, *bwd;  // motion fields per level (bwd nil when disabled)
 @property(nonatomic) NSMutableArray<id<MTLTexture>> *fwdSpare, *bwdSpare;  // for passing motion between neighbours
 @property(nonatomic) id<MTLTexture> fwdSmooth, bwdSmooth;
 @property(nonatomic) id<MTLTexture> lastFwd, lastBwd;  // the previous frame's fwdSmooth and bwdSmooth
 @property(nonatomic) NSUInteger fieldFrames;  // how many times motion was measured
 @property(nonatomic) int top;  // the coarsest level searched: the last one at least 40 pixels wide
 @property(nonatomic) id<MTLTexture> choice;  // per pixel of the finest level: the motion it follows, and how well it matched
-@property(nonatomic) id<MTLTexture> spareChoice;  // for refining it
+@property(nonatomic) id<MTLTexture> spareChoice;  // for refining it (nil when FRAMEGEN_TUNE_REFINES == 0)
 @property(nonatomic) id<MTLTexture> pin;  // per pixel, full size: pinned to the screen (a HUD), not moved
 @property(nonatomic) id<MTLBuffer> pinTiles;  // a byte per 16x16 pixels: any pinned pixel in it or on its border
+@property(nonatomic) id<MTLBuffer> projMid, projCur, cutFlag;  // projected block motions at t=0.5, t=1.0 and scene-cut flag
 @property(nonatomic) BOOL hasHistory;
 @end
 @implementation FGFrames
@@ -662,6 +1083,14 @@ enum { kSlots = 9 };  // (two made frames per game frame keep more waiting at on
 static float tune(const char *name, float value) {
     const char *v = getenv(name);  // development only (FRAMEGEN_TUNE_*), never set by Alloy
     return v ? (float)atof(v) : value;
+}
+
+static BOOL bwdEnabled(void) {
+    return !(((int)tune("FRAMEGEN_TUNE_SKIP", 1)) & 1);
+}
+
+static int refinePasses(void) {
+    return (int)tune("FRAMEGEN_TUNE_REFINES", 0);
 }
 
 static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format, NSUInteger w, NSUInteger h,
@@ -675,26 +1104,33 @@ static id<MTLTexture> makeTexture(id<MTLDevice> device, MTLPixelFormat format, N
 
 static FGFrames *makeFrames(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLPixelFormat format) {
     FGFrames *f = [FGFrames new];
+    f.device = device;
     f.width = w;
     f.height = h;
     f.format = format;
     MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     f.historySlot = -1;
+    BOOL useBwd = bwdEnabled();
+    BOOL useRefine = refinePasses() > 0;
     NSMutableArray<id<MTLTexture>> *prev = [NSMutableArray new], *cur = [NSMutableArray new], *fwd = [NSMutableArray new],
-                                  *bwd = [NSMutableArray new], *fwdSpare = [NSMutableArray new], *bwdSpare = [NSMutableArray new];
+                                  *fwdSpare = [NSMutableArray new];
+    NSMutableArray<id<MTLTexture>> *bwd = useBwd ? [NSMutableArray new] : nil;
+    NSMutableArray<id<MTLTexture>> *bwdSpare = useBwd ? [NSMutableArray new] : nil;
     NSUInteger scale = 2, widest = (NSUInteger)tune("FRAMEGEN_TUNE_WIDEST", (float)kMotionWidest);
     while (scale < kMotionMostScale && (w + scale - 1) / scale > widest) scale++;
     NSUInteger lw = (w + scale - 1) / scale, lh = (h + scale - 1) / scale;
     f.top = 0;
     while (f.top < kLevels - 1 && (lw >> (f.top + 1)) >= 40) f.top++;
     for (int level = 0; level < kLevels; level++) {
-        [prev addObject:makeTexture(device, MTLPixelFormatR16Float, lw, lh, rw)];
-        [cur addObject:makeTexture(device, MTLPixelFormatR16Float, lw, lh, rw)];
+        [prev addObject:makeTexture(device, MTLPixelFormatRGBA8Unorm, lw, lh, rw)];
+        [cur addObject:makeTexture(device, MTLPixelFormatRGBA8Unorm, lw, lh, rw)];
         NSUInteger fw = (lw + kBlock - 1) / kBlock, fh = (lh + kBlock - 1) / kBlock;
         [fwd addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
-        [bwd addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
         [fwdSpare addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
-        [bwdSpare addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
+        if (useBwd) {
+            [bwd addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
+            [bwdSpare addObject:makeTexture(device, MTLPixelFormatRGBA16Float, fw, fh, rw)];
+        }
         lw = (lw + 1) / 2;
         lh = (lh + 1) / 2;
     }
@@ -705,21 +1141,29 @@ static FGFrames *makeFrames(id<MTLDevice> device, NSUInteger w, NSUInteger h, MT
     f.fwdSpare = fwdSpare;
     f.bwdSpare = bwdSpare;
     f.fwdSmooth = makeTexture(device, MTLPixelFormatRGBA16Float, fwd[0].width, fwd[0].height, rw);
-    f.bwdSmooth = makeTexture(device, MTLPixelFormatRGBA16Float, bwd[kBwdFinest].width, bwd[kBwdFinest].height, rw);
     f.lastFwd = makeTexture(device, MTLPixelFormatRGBA16Float, fwd[0].width, fwd[0].height, rw);
-    f.lastBwd = makeTexture(device, MTLPixelFormatRGBA16Float, bwd[kBwdFinest].width, bwd[kBwdFinest].height, rw);
+    if (useBwd) {
+        f.bwdSmooth = makeTexture(device, MTLPixelFormatRGBA16Float, bwd[kBwdFinest].width, bwd[kBwdFinest].height, rw);
+        f.lastBwd = makeTexture(device, MTLPixelFormatRGBA16Float, bwd[kBwdFinest].width, bwd[kBwdFinest].height, rw);
+    }
     f.choice = makeTexture(device, MTLPixelFormatRGBA16Float, cur[0].width, cur[0].height, rw);
-    f.spareChoice = makeTexture(device, MTLPixelFormatRGBA16Float, cur[0].width, cur[0].height, rw);
+    if (useRefine) f.spareChoice = makeTexture(device, MTLPixelFormatRGBA16Float, cur[0].width, cur[0].height, rw);
     f.pin = makeTexture(device, MTLPixelFormatR8Unorm, w, h, rw);
-    f.pinTiles = [device newBufferWithLength:MAX((w + 15) / 16 * ((h + 15) / 16), 1) options:MTLResourceStorageModePrivate];
-    NSMutableArray<id<MTLTexture>> *slots = [NSMutableArray new];
-    for (int i = 0; i < kSlots; i++) {
+    NSUInteger tileBytes = (((w + 15) / 16) * ((h + 15) / 16) + 3) & ~(NSUInteger)3;
+    f.pinTiles = [device newBufferWithLength:MAX(tileBytes, (NSUInteger)4) options:MTLResourceStorageModePrivate];
+    NSUInteger projBlocks = MAX(fwd[0].width * fwd[0].height, (NSUInteger)1);
+    f.projMid = [device newBufferWithLength:projBlocks * 2 * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+    f.projCur = [device newBufferWithLength:projBlocks * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+    f.cutFlag = [device newBufferWithLength:16 options:MTLResourceStorageModePrivate];
+    for (int i = 0; i < kInitialSlots; i++) {
         id<MTLTexture> t = makeTexture(device, format, w, h, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
         if (t == nil) return nil;
-        [slots addObject:t];
+        f->slotTex[i] = t;
     }
-    f.slots = slots;
-    return (f.fwdSmooth && f.bwdSmooth && f.lastFwd && f.lastBwd && f.choice && f.spareChoice && f.pin && f.pinTiles) ? f : nil;
+    f.allocatedSlots = kInitialSlots;
+    BOOL bwdOK = !useBwd || (f.bwdSmooth && f.lastBwd);
+    BOOL refineOK = !useRefine || (f.spareChoice != nil);
+    return (f.fwdSmooth && f.lastFwd && f.choice && f.pin && f.pinTiles && f.projMid && f.projCur && f.cutFlag && bwdOK && refineOK) ? f : nil;
 }
 
 static void dispatch2D(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineState> state, NSUInteger w, NSUInteger h) {
@@ -752,17 +1196,20 @@ static void encodeMiddle(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFra
         id<MTLTexture> t = f.lastFwd;
         f.lastFwd = f.fwdSmooth;
         f.fwdSmooth = t;
-        t = f.lastBwd;
-        f.lastBwd = f.bwdSmooth;
-        f.bwdSmooth = t;
+        if (f.lastBwd != nil && f.bwdSmooth != nil) {
+            t = f.lastBwd;
+            f.lastBwd = f.bwdSmooth;
+            f.bwdSmooth = t;
+        }
     }
     int temporal = f.fieldFrames > 0 ? 1 : 0;
     f.fieldFrames++;
     float lambda = tune("FRAMEGEN_TUNE_LAMBDA", 0.05f);
     int passes = (int)tune("FRAMEGEN_TUNE_PASSES", 0);
     int skip = (int)tune("FRAMEGEN_TUNE_SKIP", 1);  // development only: 1 backward motion (off: it offered wrong motion more than right), 2 choosing
+    BOOL useBwd = !(skip & 1) && f.bwd != nil && f.bwdSmooth != nil;
     for (int dir = 0; dir < 2; dir++) {
-        if (dir == 1 && (skip & 1)) continue;
+        if (dir == 1 && !useBwd) continue;
         NSArray<id<MTLTexture>> *a = dir == 0 ? f.prevPyramid : f.curPyramid;
         NSArray<id<MTLTexture>> *b = dir == 0 ? f.curPyramid : f.prevPyramid;
         NSMutableArray<id<MTLTexture>> *fields = dir == 0 ? f.fwd : f.bwd;
@@ -772,9 +1219,13 @@ static void encodeMiddle(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFra
         int finest = dir == 0 ? 0 : kBwdFinest;
         for (int level = f.top; level >= finest && (fgSteps & kStepSearch); level--) {
             BOOL coarsest = level == f.top;
+            int stride = 2;
+            int wideRange = (!coarsest && level == 2) ? 18 : ((!coarsest && level == 1) ? 12 : 0);
+            float wideErr = level == 2 ? tune("FRAMEGEN_TUNE_WIDE_ERR2", 0.10f) : tune("FRAMEGEN_TUNE_WIDE_ERR1", 0.18f);
             SearchParams sp = {.radius = coarsest ? (int)tune("FRAMEGEN_TUNE_RADIUS", 7) : (level == finest ? 1 : (int)tune("FRAMEGEN_TUNE_RADIUS_MID", 1)), .hasCoarse = coarsest ? 0 : 1, .lambda = lambda,
-                               .subpixel = level == finest ? (int)tune("FRAMEGEN_TUNE_SUBPIXEL", 2) : 0, .stride = 2, .propagate = 0, .temporal = temporal,
-                               .level = level - finest, .exact = tune("FRAMEGEN_TUNE_EXACT", 0.002f), .fewer = (int)tune("FRAMEGEN_TUNE_FEWER", 1)};
+                               .subpixel = level == finest ? (int)tune("FRAMEGEN_TUNE_SUBPIXEL", 2) : 0, .stride = stride, .propagate = 0, .temporal = temporal,
+                               .level = level - finest, .exact = tune("FRAMEGEN_TUNE_EXACT", 0.002f), .fewer = (int)tune("FRAMEGEN_TUNE_FEWER", 1),
+                               .wideErr = wideErr, .wideRange = wideRange};
             [enc setComputePipelineState:p.search];
             [enc setTexture:a[level] atIndex:0];
             [enc setTexture:b[level] atIndex:1];
@@ -786,10 +1237,12 @@ static void encodeMiddle(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFra
             [enc dispatchThreadgroups:MTLSizeMake(fields[level].width, fields[level].height, 1)
                 threadsPerThreadgroup:MTLSizeMake(kBlock, kBlock, 1)];
             [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
-            // Neighbours' motion as candidates, nudged towards their median.
-            for (int pass = 0; pass < passes; pass++) {
-                SearchParams pp = {.radius = 0, .hasCoarse = 0, .lambda = lambda, .subpixel = 0, .stride = 2, .propagate = 1,
-                                   .temporal = 0, .level = level - finest};
+            // Propagate motion across neighbours at coarse/mid levels (level >= 2, plus fwd level 1) so fast camera
+            // turns stay coherent and foreground characters propagate into narrow heads/limbs before level 0.
+            int levelPasses = passes > 0 ? passes : ((level >= 2 || (level == 1 && dir == 0)) ? 1 : 0);
+            for (int pass = 0; pass < levelPasses; pass++) {
+                SearchParams pp = {.radius = 0, .hasCoarse = 0, .lambda = lambda, .subpixel = 0, .stride = stride, .propagate = 1,
+                                   .temporal = 0, .level = level - finest, .exact = 0.0f, .fewer = 0, .wideErr = 0.0f, .wideRange = 0};
                 [enc setTexture:fields[level] atIndex:2];
                 [enc setTexture:spares[level] atIndex:3];
                 [enc setBytes:&pp length:sizeof pp atIndex:0];
@@ -806,31 +1259,58 @@ static void encodeMiddle(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFra
         if (fgSteps & kStepMedian) dispatch2D(enc, p.median, fields[finest].width, fields[finest].height);
     }
     [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+    if (fgSteps & (kStepMedian | kStepChoose)) {
+        uint32_t projCount = (uint32_t)(f.fwd[0].width * f.fwd[0].height);
+        [enc setComputePipelineState:p.clearProj];
+        [enc setBuffer:f.projMid offset:0 atIndex:0];
+        [enc setBuffer:f.projCur offset:0 atIndex:1];
+        [enc setBytes:&projCount length:sizeof projCount atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake((projCount + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setTexture:f.fwd[0] atIndex:0];
+        [enc setTexture:f.fwdSmooth atIndex:1];
+        [enc setBuffer:f.projMid offset:0 atIndex:2];
+        [enc setBuffer:f.projCur offset:0 atIndex:3];
+        dispatch2D(enc, p.project, f.fwd[0].width, f.fwd[0].height);
+        [enc setComputePipelineState:p.scenecut];
+        [enc setTexture:f.fwd[0] atIndex:0];
+        [enc setBuffer:f.cutFlag offset:0 atIndex:0];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+    }
     id<MTLTexture> level0 = f.curPyramid[0];
     ChooseParams ch;
     // A half-size pixel's place in the field texture, whose texels are 8x8 blocks of it.
     ch.fieldUV[0] = 1.0f / (float)(kBlock * f.fwdSmooth.width);
     ch.fieldUV[1] = 1.0f / (float)(kBlock * f.fwdSmooth.height);
-    id<MTLTexture> bwdLevel = f.curPyramid[kBwdFinest];
-    ch.bwdUV[0] = (float)bwdLevel.width / (float)level0.width / (float)(kBlock * f.bwdSmooth.width);
-    ch.bwdUV[1] = (float)bwdLevel.height / (float)level0.height / (float)(kBlock * f.bwdSmooth.height);
-    ch.bwdScale = (float)level0.width / (float)bwdLevel.width;
+    if (useBwd) {
+        id<MTLTexture> bwdLevel = f.curPyramid[kBwdFinest];
+        ch.bwdUV[0] = (float)bwdLevel.width / (float)level0.width / (float)(kBlock * f.bwdSmooth.width);
+        ch.bwdUV[1] = (float)bwdLevel.height / (float)level0.height / (float)(kBlock * f.bwdSmooth.height);
+        ch.bwdScale = (float)level0.width / (float)bwdLevel.width;
+    } else {
+        ch.bwdUV[0] = ch.bwdUV[1] = 0.0f;
+        ch.bwdScale = 1.0f;
+    }
     ch.zeroWeight = tune("FRAMEGEN_TUNE_ZERO", 1.0f);
     ch.step = tune("FRAMEGEN_TUNE_STEP", 4.0f);
-    ch.useBwd = !(skip & 1);
+    ch.useBwd = useBwd ? 1 : 0;
     ch.margin = tune("FRAMEGEN_TUNE_MARGIN", 0.006f);
     ch.same = tune("FRAMEGEN_TUNE_SAME", 0.6f);
+    ch.fieldW = (uint32_t)f.fwd[0].width;
+    ch.fieldH = (uint32_t)f.fwd[0].height;
     [enc setTexture:f.prevPyramid[0] atIndex:0];
     [enc setTexture:level0 atIndex:1];
     [enc setTexture:f.fwdSmooth atIndex:2];
-    [enc setTexture:f.bwdSmooth atIndex:3];
+    [enc setTexture:useBwd ? f.bwdSmooth : f.fwdSmooth atIndex:3];
     [enc setTexture:f.fwd[0] atIndex:5];
-    [enc setTexture:f.bwd[kBwdFinest] atIndex:6];
+    [enc setTexture:useBwd ? f.bwd[kBwdFinest] : f.fwd[0] atIndex:6];
     [enc setTexture:f.choice atIndex:4];
     [enc setBytes:&ch length:sizeof ch atIndex:0];
+    [enc setBuffer:f.projMid offset:0 atIndex:1];
     if (!(skip & 2) && (fgSteps & kStepChoose)) dispatch2D(enc, p.choose, f.choice.width, f.choice.height);
     [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
-    int refines = (int)tune("FRAMEGEN_TUNE_REFINES", 0);
+    int refines = f.spareChoice != nil ? refinePasses() : 0;
     for (int pass = 0; pass < refines; pass++) {
         [enc setTexture:f.prevPyramid[0] atIndex:0];
         [enc setTexture:level0 atIndex:1];
@@ -845,32 +1325,64 @@ static void encodeMiddle(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFra
     }
 }
 
+static BOOL isLinearFormat(MTLPixelFormat format) {
+    switch (format) {
+        case MTLPixelFormatBGRA8Unorm_sRGB:
+        case MTLPixelFormatRGBA8Unorm_sRGB:
+        case MTLPixelFormatRGBA16Float:
+        case MTLPixelFormatRG11B10Float:
+        case MTLPixelFormatRGB9E5Float:
+        case MTLPixelFormatRGBA32Float:
+        case MTLPixelFormatBGR10_XR_sRGB:
+        case MTLPixelFormatBGRA10_XR_sRGB:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static SynthParams makeSynthParams(FGFrames *f, float phase) {
+    id<MTLTexture> level0 = f.curPyramid[0];
+    id<MTLTexture> bwdLevel = f.curPyramid[kBwdFinest];
+    BOOL useBwd = bwdEnabled() && f.bwd != nil && f.bwdSmooth != nil;
+    return (SynthParams){.vectorScale = (float)f.width / (float)level0.width,
+                         .errLimit = tune("FRAMEGEN_TUNE_ERRLIMIT", 0.12f),
+                         .agree = tune("FRAMEGEN_TUNE_AGREE", 0.06f), .phase = phase,
+                         .fieldUV = {1.0f / (float)(kBlock * f.fwdSmooth.width), 1.0f / (float)(kBlock * f.fwdSmooth.height)},
+                         .bwdUV = {useBwd ? (float)bwdLevel.width / (float)level0.width / (float)(kBlock * f.bwdSmooth.width) : 0.0f,
+                                   useBwd ? (float)bwdLevel.height / (float)level0.height / (float)(kBlock * f.bwdSmooth.height) : 0.0f},
+                         .bwdScale = useBwd ? (float)level0.width / (float)bwdLevel.width : 1.0f,
+                         .spread = tune("FRAMEGEN_TUNE_SPREAD", 2.0f), .pinSteps = (int)tune("FRAMEGEN_TUNE_PINSTEPS", 2),
+                         .fieldW = (uint32_t)f.fwd[0].width, .fieldH = (uint32_t)f.fwd[0].height,
+                         .useBwd = useBwd ? 1 : 0, .isLinear = isLinearFormat(f.format) ? 1 : 0, ._pad = 0};
+}
+
+// Clear pinTiles and mark screen-pinned (HUD) pixels inside the caller's compute encoder (no Blit/Compute split).
+static void encodePin(FGPipelines *p, id<MTLComputeCommandEncoder> enc, FGFrames *f, id<MTLTexture> cur) {
+    if (!(fgSteps & kStepPin)) return;
+    SynthParams sy = makeSynthParams(f, 0.5f);
+    uint32_t tileWords = (uint32_t)(f.pinTiles.length / sizeof(uint32_t));
+    [enc setComputePipelineState:p.clearTiles];
+    [enc setBuffer:f.pinTiles offset:0 atIndex:0];
+    [enc setBytes:&tileWords length:sizeof tileWords atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake((tileWords + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [enc setTexture:f.history atIndex:0];
+    [enc setTexture:cur atIndex:1];
+    [enc setTexture:f.fwdSmooth atIndex:2];
+    [enc setTexture:f.pin atIndex:3];
+    [enc setBytes:&sy length:sizeof sy atIndex:0];
+    [enc setBuffer:f.pinTiles offset:0 atIndex:1];
+    dispatch2D(enc, p.pin, f.width, f.height);
+}
+
 // The frame `phase` of the way from prev (f.history) to `cur` (0.5: the middle), along the motion chosen by
 // encodeMiddle, drawn into `dst`.
 static void encodeSynth(FGPipelines *p, id<MTLCommandBuffer> cb, FGFrames *f, id<MTLTexture> cur, id<MTLTexture> dst,
-                        float phase, BOOL again) {
-    // `again`: a second made frame between the same two game frames; the pinned pixels are the same.
+                        float phase) {
     id<MTLRenderPipelineState> state = renderPipeline(p, p.synthFn, p.synthByFormat, dst.pixelFormat);
     if (state == nil) return;
-    SynthParams sy = {.vectorScale = (float)f.width / (float)f.curPyramid[0].width, .errLimit = tune("FRAMEGEN_TUNE_ERRLIMIT", 0.12f),
-                      .agree = tune("FRAMEGEN_TUNE_AGREE", 0.06f), .phase = phase,
-                      .fieldUV = {1.0f / (float)(kBlock * f.fwdSmooth.width), 1.0f / (float)(kBlock * f.fwdSmooth.height)},
-                      .spread = tune("FRAMEGEN_TUNE_SPREAD", 2.0f), .pinSteps = (int)tune("FRAMEGEN_TUNE_PINSTEPS", 2)};
-    if ((fgSteps & kStepPin) && !again) {
-        id<MTLBlitCommandEncoder> clear = [cb blitCommandEncoder];
-        [clear fillBuffer:f.pinTiles range:NSMakeRange(0, f.pinTiles.length) value:0];
-        [clear endEncoding];
-        id<MTLComputeCommandEncoder> pinEnc = [cb computeCommandEncoder];
-        pinEnc.label = @"Alloy frame generation: pinned pixels";
-        [pinEnc setTexture:f.history atIndex:0];
-        [pinEnc setTexture:cur atIndex:1];
-        [pinEnc setTexture:f.fwdSmooth atIndex:2];
-        [pinEnc setTexture:f.pin atIndex:3];
-        [pinEnc setBytes:&sy length:sizeof sy atIndex:0];
-        [pinEnc setBuffer:f.pinTiles offset:0 atIndex:1];
-        dispatch2D(pinEnc, p.pin, f.width, f.height);
-        [pinEnc endEncoding];
-    }
+    SynthParams sy = makeSynthParams(f, phase);
     if (!(fgSteps & kStepDraw)) return;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = dst;
@@ -884,8 +1396,12 @@ static void encodeSynth(FGPipelines *p, id<MTLCommandBuffer> cb, FGFrames *f, id
     [enc setFragmentTexture:f.choice atIndex:2];
     [enc setFragmentTexture:f.fwdSmooth atIndex:3];
     [enc setFragmentTexture:f.pin atIndex:4];
+    [enc setFragmentTexture:f.fwd[0] atIndex:5];
+    [enc setFragmentTexture:sy.useBwd ? f.bwd[kBwdFinest] : f.fwd[0] atIndex:6];
     [enc setFragmentBytes:&sy length:sizeof sy atIndex:0];
     [enc setFragmentBuffer:f.pinTiles offset:0 atIndex:1];
+    [enc setFragmentBuffer:f.projCur offset:0 atIndex:2];
+    [enc setFragmentBuffer:f.cutFlag offset:0 atIndex:3];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
 }
@@ -1015,7 +1531,7 @@ __attribute__((visibility("default"))) void AlloyFG_ProfileForTest(id<MTLCommand
         encodeMiddle(p, e, f);
         [e endEncoding];
     };
-    f.history = f.slots[0];
+    f.history = f->slotTex[0];
     run(^(id<MTLCommandBuffer> cb) {
         id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
         encodePyramid(p, e, f, prev);
@@ -1043,12 +1559,16 @@ __attribute__((visibility("default"))) void AlloyFG_ProfileForTest(id<MTLCommand
         fgSteps = kStepSearch; t[1] = run(middle);
         fgSteps = kStepMedian; t[2] = run(middle);
         fgSteps = kStepChoose; t[3] = run(middle);
-        fgSteps = kStepPin; t[4] = run(^(id<MTLCommandBuffer> cb) { encodeSynth(p, cb, f, cur, out, tune("FRAMEGEN_CHECK_PHASE", 0.5f), NO); });
-        fgSteps = kStepDraw; t[5] = run(^(id<MTLCommandBuffer> cb) { encodeSynth(p, cb, f, cur, out, tune("FRAMEGEN_CHECK_PHASE", 0.5f), NO); });
+        fgSteps = kStepPin; t[4] = run(^(id<MTLCommandBuffer> cb) {
+            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+            encodePin(p, e, f, cur);
+            [e endEncoding];
+        });
+        fgSteps = kStepDraw; t[5] = run(^(id<MTLCommandBuffer> cb) { encodeSynth(p, cb, f, cur, out, tune("FRAMEGEN_CHECK_PHASE", 0.5f)); });
         fgSteps = kStepAll;
         t[6] = run(^(id<MTLCommandBuffer> cb) {
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-            [bl copyFromTexture:cur toTexture:f.slots[1]];
+            [bl copyFromTexture:cur toTexture:f->slotTex[1]];
             [bl endEncoding];
         });
         // As for a game frame: the pyramid, the motion, the made frame and the copy kept for the next frame.
@@ -1057,14 +1577,16 @@ __attribute__((visibility("default"))) void AlloyFG_ProfileForTest(id<MTLCommand
             encodePyramid(p, e, f, cur);
             [e memoryBarrierWithScope:MTLBarrierScopeTextures];
             encodeMiddle(p, e, f);
+            [e memoryBarrierWithScope:MTLBarrierScopeTextures];
+            encodePin(p, e, f, cur);
             [e endEncoding];
-            encodeSynth(p, cb, f, cur, out, tune("FRAMEGEN_CHECK_PHASE", 0.5f), NO);
+            encodeSynth(p, cb, f, cur, out, tune("FRAMEGEN_CHECK_PHASE", 0.5f));
             id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
-            [bl copyFromTexture:cur toTexture:f.slots[1]];
+            [bl copyFromTexture:cur toTexture:f->slotTex[1]];
             [bl endEncoding];
         });
         // Not part of a game frame's work: each picture copied into a drawable when it is shown (two a game frame).
-        t[8] = run(^(id<MTLCommandBuffer> cb) { encodeCopy(p, cb, f.slots[1], out); });
+        t[8] = run(^(id<MTLCommandBuffer> cb) { encodeCopy(p, cb, f->slotTex[1], out); });
         for (int i = 0; i < kParts; i++) if (t[i] < best[i]) best[i] = t[i];
     }
     printf("steps:");
@@ -1083,7 +1605,7 @@ __attribute__((visibility("default"))) BOOL AlloyFG_MiddleForTest(id<MTLCommandQ
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
     encodePyramid(p, enc, f, prev);
     [enc endEncoding];
-    f.history = f.slots[0];
+    f.history = f->slotTex[0];
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit copyFromTexture:prev toTexture:f.history];
     [blit endEncoding];
@@ -1092,9 +1614,11 @@ __attribute__((visibility("default"))) BOOL AlloyFG_MiddleForTest(id<MTLCommandQ
     encodePyramid(p, enc, f, cur);
     [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
     encodeMiddle(p, enc, f);
+    [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+    encodePin(p, enc, f, cur);
     [enc endEncoding];
     // FRAMEGEN_CHECK_PHASE (development only): another phase; above 1, the low-delay prediction past `cur`.
-    encodeSynth(p, cb, f, cur, out, tune("FRAMEGEN_CHECK_PHASE", 0.5f), NO);
+    encodeSynth(p, cb, f, cur, out, tune("FRAMEGEN_CHECK_PHASE", 0.5f));
     [cb commit];
     [cb waitUntilCompleted];
     AlloyFG_LastTestGPUMilliseconds = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
@@ -1155,9 +1679,41 @@ typedef struct {
     // when it was last measured without them, how long until the next look, and what the last look found.
     double fastEnough, lastProbe, probeEvery;
     int probing, fastSeen;
+    int lowShownStreak;  // consecutive borderline shown-share windows (prevents a single transient dip from triggering a 20 s pause)
     double lastFrame;  // when the game's last frame came: a long gap is a hitch, not the game's frame rate
+    _Atomic uint32_t epoch;  // bumped on phase/window resets so stale callbacks from before a hitch are ignored
     _Atomic int shown, lost, errors;                  // made frames, reported from other threads
 } FGGovernor;
+
+// Hitch-resilient sliding-window p87 estimator for GPU/copy completion times (microseconds).
+// Ignores 1-2 isolated shader-compile / streaming spikes while adapting within 3 frames to sustained load changes.
+typedef struct {
+    long long ring[16];
+    int count, next, cap;
+    long long value;
+} FGReadyEst;
+
+static long long fgReadyUpdate(FGReadyEst *e, long long sample) {
+    if (sample < 0) sample = 0;
+    int cap = e->cap > 0 && e->cap <= 16 ? e->cap : 16;
+    if (e->count >= 4 && e->value > 0 && sample > e->value * 3 && sample > 80000)
+        sample = MAX(e->value * 2, 80000);
+    e->ring[e->next] = sample;
+    e->next = (e->next + 1) % cap;
+    if (e->count < cap) e->count++;
+    long long sorted[16];
+    int n = e->count;
+    for (int i = 0; i < n; i++) sorted[i] = e->ring[i];
+    for (int i = 1; i < n; i++) {
+        long long v = sorted[i];
+        int j = i - 1;
+        while (j >= 0 && sorted[j] > v) { sorted[j + 1] = sorted[j]; j--; }
+        sorted[j + 1] = v;
+    }
+    int drop = cap >= 12 ? (n >= 12 ? 2 : (n >= 5 ? 1 : 0)) : (n >= 5 ? 1 : 0);
+    e->value = sorted[n - 1 - drop];
+    return e->value;
+}
 
 static const double kGovBaselineSeconds = 1.0, kGovWindowSeconds = 2.0, kGovCheckSeconds = 1.0, kGovSlower = 1.25,
                     kGovFirstRest = 20.0, kGovLongestRest = 160.0, kGovForgiveAfter = 60.0,
@@ -1167,12 +1723,14 @@ static const double kGovBaselineSeconds = 1.0, kGovWindowSeconds = 2.0, kGovChec
                     // So a second without them is measured 10 seconds after they start, then after 20 more, 40... while
                     // they are found worth it.
                     kGovProbeFirst = 10.0, kGovProbeLongest = 160.0;
-static const int kGovMinShownPercent = 60, kGovMinJudged = 10;
+static const int kGovMinShownPercent = 60, kGovSevereShownPercent = 35, kGovMinJudged = 10;
 
 static void fgGovernorEnter(FGGovernor *g, FGGPhase phase, double now) {
+    if (phase != g->phase) g->lowShownStreak = 0;
     g->phase = phase;
     g->phaseStart = g->windowStart = now;
     g->windowFrames = 0;
+    atomic_fetch_add(&g->epoch, 1);
     atomic_store(&g->shown, 0);
     atomic_store(&g->lost, 0);
 }
@@ -1184,7 +1742,11 @@ static void fgGovernorStart(FGGovernor *g, double now) {
     fgGovernorEnter(g, FGG_BASELINE, now);
 }
 
-static void fgGovernorMade(FGGovernor *g, BOOL shown) { atomic_fetch_add(shown ? &g->shown : &g->lost, 1); }
+static void fgGovernorMadeEpoch(FGGovernor *g, uint32_t epoch, BOOL shown) {
+    if (atomic_load(&g->epoch) != epoch) return;
+    atomic_fetch_add(shown ? &g->shown : &g->lost, 1);
+}
+static void fgGovernorMade(FGGovernor *g, BOOL shown) { fgGovernorMadeEpoch(g, atomic_load(&g->epoch), shown); }
 static void fgGovernorError(FGGovernor *g) { atomic_fetch_add(&g->errors, 1); }
 
 // Made frames again at once, in another way (two per game frame, the game held at `baseline` seconds a frame).
@@ -1204,10 +1766,14 @@ static FGGEvent fgGovernorRest(FGGovernor *g, FGGEvent why, double now) {
 static FGGEvent fgGovernorFrame(FGGovernor *g, double now, BOOL *generate) {
     // A stall (a level loading, shaders compiling, the window in the background) is not the game's frame rate: counted
     // into a window it read as "slower with made frames" and rested generation for 20 s, then 40, 80, 160. The window
-    // it falls in starts again after it.
-    if (g->lastFrame > 0 && now - g->lastFrame > 0.25 && g->phase != FGG_REST) {
+    // it falls in starts again after it (including 120-250 ms shader/streaming hitches well above normal frame time).
+    double dt = g->lastFrame > 0 ? now - g->lastFrame : 0;
+    BOOL hitch = dt > 0.25 || (g->baseline > 0 && dt > MAX(0.12, 4.0 * g->baseline));
+    if (hitch && g->phase != FGG_REST) {
         g->windowStart = now;
         g->windowFrames = 0;
+        g->lowShownStreak = 0;
+        atomic_fetch_add(&g->epoch, 1);
         atomic_store(&g->shown, 0);
         atomic_store(&g->lost, 0);
     }
@@ -1232,7 +1798,11 @@ static FGGEvent fgGovernorFrame(FGGovernor *g, double now, BOOL *generate) {
                 int shown = atomic_load(&g->shown), lost = atomic_load(&g->lost);
                 g->withInterval = interval;
                 g->shownShare = shown + lost > 0 ? 100 * shown / (shown + lost) : 100;
-                if (shown + lost >= kGovMinJudged && g->shownShare < kGovMinShownPercent)
+                BOOL lowShown = shown + lost >= kGovMinJudged && g->shownShare < kGovMinShownPercent;
+                BOOL severeLoss = lowShown && g->shownShare < kGovSevereShownPercent;
+                if (lowShown) g->lowShownStreak++;
+                else g->lowShownStreak = 0;
+                if (severeLoss || g->lowShownStreak >= 2)
                     event = fgGovernorRest(g, FGG_PAUSED_LOST, now);
                 else if (interval > g->baseline * kGovSlower)
                     fgGovernorEnter(g, FGG_CHECK, now);
@@ -1380,6 +1950,42 @@ __attribute__((visibility("default"))) int AlloyFG_GovernorForTest(void) {
     }
     printf("loading screen at 15 fps, then 55 fps alone and 40 with: paused at %.0f s (expect within 15)\n", slowerAt);
     if (slowerAt < 0 || slowerAt > 15) failures++;
+    // 7. Periodic 150 ms shader hitches & a single transient 55% window do not trigger a 20 s pause, while sustained 55% does.
+    fgGovernorStart(&g, 0);
+    t = 0;
+    BOOL hitchPaused = NO;
+    for (int i = 0; i < 600; i++) {
+        FGGEvent e = fgGovernorFrame(&g, t, &generate);
+        if (e >= FGG_PAUSED_SLOWER) hitchPaused = YES;
+        if (generate) {
+            BOOL dip = (t >= 8.0 && t < 10.0) && (i % 2 == 1);  // single 2 s window around ~50% shown
+            fgGovernorMade(&g, !dip);
+        }
+        t += (i > 60 && i % 90 == 0) ? 0.15 : 1 / 24.0;
+    }
+    printf("24 fps with 150 ms hitches and one 2 s dip: paused %s (expect no), phase %d\n", hitchPaused ? "yes" : "no", g.phase);
+    if (hitchPaused || g.phase != FGG_ON) failures++;
+    fgGovernorStart(&g, 0);
+    why = FGG_NOTHING;
+    for (int i = 0; i < 300 && why == FGG_NOTHING; i++) {
+        FGGEvent e = fgGovernorFrame(&g, i / 24.0, &generate);
+        if (e >= FGG_PAUSED_SLOWER) why = e;
+        if (generate) fgGovernorMade(&g, (i % 20) < 11);  // sustained 55% shown across consecutive windows
+    }
+    printf("sustained 55%% shown across consecutive windows: pause reason %d (expect %d)\n", why, FGG_PAUSED_LOST);
+    if (why != FGG_PAUSED_LOST) failures++;
+    // 8. Completion-time p87 estimator ignores isolated 180 ms hitches, adapts in 3 frames to sustained load, and recovers quickly.
+    FGReadyEst est = {.cap = 16};
+    for (int i = 0; i < 16; i++) fgReadyUpdate(&est, 35000);
+    fgReadyUpdate(&est, 180000);
+    long long after1 = fgReadyUpdate(&est, 180000);
+    long long afterSustained = 0;
+    for (int i = 0; i < 3; i++) afterSustained = fgReadyUpdate(&est, 55000);
+    long long afterDrop = 0;
+    for (int i = 0; i < 16; i++) afterDrop = fgReadyUpdate(&est, 28000);
+    printf("ready p87 estimator: after 2x 180 ms hitch = %.1f ms (expect 35), after 3x 55 ms = %.1f ms (expect 55), after drop = %.1f ms (expect 28)\n",
+           after1 / 1000.0, afterSustained / 1000.0, afterDrop / 1000.0);
+    if (after1 > 40000 || afterSustained < 50000 || afterDrop > 30000) failures++;
     printf("%s\n", failures == 0 ? "PASS" : "FAIL");
     return failures;
 }
@@ -1387,11 +1993,14 @@ __attribute__((visibility("default"))) int AlloyFG_GovernorForTest(void) {
 @interface FGLayerState : NSObject {
   @public
     FGGovernor governor;
+    os_unfair_lock estLock;
+    FGReadyEst readyEst;
+    FGReadyEst readyRealEst;
     _Atomic int queued;  // frames handed to our thread and not yet encoded there
     _Atomic long long readyMicros;
     _Atomic long long readyRealMicros;
     _Atomic long long lastRealContentMicros;  // the content time of the last game frame presented on our layer
-    _Atomic long long lastRealCallMicros;  // and when it was presented  // low delay: the same for the game frame's copy alone  // how long after the game presents a frame our work on it is done: a slowly falling peak
+    _Atomic long long lastRealCallMicros;  // and when it was presented
 }
 @property(nonatomic) FGFrames *frames;
 @property(nonatomic) CFTimeInterval lastPresent, interval;  // seconds; interval is a running average
@@ -1422,6 +2031,7 @@ __attribute__((visibility("default"))) int AlloyFG_GovernorForTest(void) {
 @property(nonatomic) CFTimeInterval unwantedSince;
 @property(nonatomic) CFTimeInterval lastContent;  // when the game presented the last frame our thread encoded
 @property(nonatomic) CFTimeInterval lastShowReal;  // when that frame was to be shown
+@property(nonatomic) CFTimeInterval smoothDelay;  // smoothed pacing delay to avoid refresh-boundary chatter
 // Two made frames per game frame, the game held at a third of the display's rate (see "Three for one").
 @property(nonatomic) BOOL triple, pairFailed;
 @property(nonatomic) CFTimeInterval paceNext, pairRetryAt, pairRetryAfter;
@@ -1564,9 +2174,10 @@ static dispatch_queue_t presenterQueue(void) {
 // themselves, it crept: presented earlier, a picture still came at its refresh and the lag looked longer.)
 static _Atomic long long showLagMicros;
 
-// How long our copy of a picture into a drawable has recently taken at most, from taking the drawable to the copy done
-// on the GPU (microseconds): a slowly falling peak.
+// How long our copy of a picture into a drawable has recently taken (microseconds): hitch-resilient sliding window.
 static _Atomic long long copyMicros;
+static os_unfair_lock copyEstLock = OS_UNFAIR_LOCK_INIT;
+static FGReadyEst copyEst = {.cap = 8};
 
 // `target`: when it is to reach the screen; 0: presented as soon as it can be, not measured. `check`, if any, runs just
 // before the present and can call it off (NO).
@@ -1599,7 +2210,7 @@ static _Atomic long long lastPresentedMicros;
 
 // `madeFor`: the layer state of a made frame, told whether it was shown. `asked`: when it was encoded (on our layer; 0
 // for the game's).
-static void countShown(id<MTLDrawable> drawable, FGLayerState *madeFor, CFTimeInterval asked, CFTimeInterval content) {
+static void countShown(id<MTLDrawable> drawable, FGLayerState *madeFor, uint32_t govEpoch, CFTimeInterval asked, CFTimeInterval content) {
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
         if (asked > 0) {
             int kind = madeFor != nil ? 0 : 1;
@@ -1635,7 +2246,7 @@ static void countShown(id<MTLDrawable> drawable, FGLayerState *madeFor, CFTimeIn
         BOOL shown = d.presentedTime > 0;
         if (shown) atomic_store(&presentTimesWork, true);
         atomic_fetch_add(shown ? &stats.shownFrames : &stats.droppedFrames, 1);
-        if (madeFor != nil) fgGovernorMade(&madeFor->governor, shown || !atomic_load(&presentTimesWork));
+        if (madeFor != nil) fgGovernorMadeEpoch(&madeFor->governor, govEpoch, shown || !atomic_load(&presentTimesWork));
         if (madeFor != nil && !shown) atomic_fetch_add(&stats.droppedMade, 1);
     }];
 }
@@ -1761,6 +2372,9 @@ static FGLayerState *layerStateForFrame(CAMetalLayer *layer, int mode, CFTimeInt
     FGLayerState *state = objc_getAssociatedObject(layer, &kStateKey);
     if (state == nil) {
         state = [FGLayerState new];
+        state->estLock = OS_UNFAIR_LOCK_INIT;
+        state->readyEst.cap = 16;
+        state->readyRealEst.cap = 16;
         fgGovernorStart(&state->governor, now);
         objc_setAssociatedObject(layer, &kStateKey, state, OBJC_ASSOCIATION_RETAIN);
     }
@@ -1869,6 +2483,14 @@ static FGLayerState *layerStateForFrame(CAMetalLayer *layer, int mode, CFTimeInt
             else if (now - state.standbySince > 4.0) {
                 state.standby = YES;
                 if (state.gameFramebufferOnly) setOurFramebufferOnly(layer, YES);
+                dispatch_async(presenterQueue(), ^{
+                    if (state.standby) {
+                        state.frames = nil;
+                        state.lastContent = 0;
+                        state.lastShowReal = 0;
+                        state.smoothDelay = 0;
+                    }
+                });
                 if (debugMarks) FG_LOG("debug: standing by, the game's frames pass untouched\n");
             }
         }
@@ -2076,13 +2698,79 @@ static void followGameLayer(CAMetalLayer *own, id<MTLTexture> frame) {
 }
 
 // A free picture texture of `f`, taken (-1: none). `keep`: how many must stay free for game frames after this one.
-static int takeSlot(FGFrames *f, int keep) {
-    int free = 0, found = -1;
-    for (int i = 0; i < kSlots; i++)
-        if (!atomic_load(&f->slotBusy[i]) && !atomic_load(&f->slotKept[i])) { free++; if (found < 0) found = i; }
+// Reuses already-allocated slots first and grows lazily up to kSlots on demand (presenterQueue only).
+static int takeSlot(FGFrames *f, int keep, CFTimeInterval now) {
+    int free = 0, freeExisting = -1, freeNew = -1;
+    for (int i = 0; i < kSlots; i++) {
+        if (!atomic_load(&f->slotBusy[i]) && !atomic_load(&f->slotKept[i])) {
+            free++;
+            if (f->slotTex[i] != nil) {
+                if (freeExisting < 0) freeExisting = i;
+            } else if (freeNew < 0) {
+                freeNew = i;
+            }
+        }
+    }
+    int found = freeExisting >= 0 ? freeExisting : freeNew;
     if (found < 0 || free <= keep) return -1;
+    if (f->slotTex[found] == nil) {
+        id<MTLTexture> t = makeTexture(f.device, f.format, f.width, f.height,
+                                       MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        if (t == nil) return -1;
+        f->slotTex[found] = t;
+        if (found + 1 > f.allocatedSlots) f.allocatedSlots = found + 1;
+    }
+    if (found >= kInitialSlots) f.lastHighSlotUse = now;
     atomic_store(&f->slotBusy[found], true);
     return found;
+}
+
+// Release lazily-grown slots above kInitialSlots once they have been idle for 5 seconds (presenterQueue only).
+static void trimSlots(FGFrames *f, CFTimeInterval now) {
+    if (f == nil || f.allocatedSlots <= kInitialSlots) return;
+    if (now - f.lastHighSlotUse < 5.0) return;
+    int highest = kInitialSlots;
+    for (int i = kInitialSlots; i < kSlots; i++) {
+        if (f->slotTex[i] == nil) continue;
+        if (!atomic_load(&f->slotBusy[i]) && !atomic_load(&f->slotKept[i])) {
+            f->slotTex[i] = nil;
+        } else {
+            highest = i + 1;
+        }
+    }
+    f.allocatedSlots = highest;
+}
+
+// Unit test entry (FrameGenCheck memory): verifies lazy slot growth, reuse, trimming, and skipping disabled textures.
+__attribute__((visibility("default"))) int AlloyFG_MemoryForTest(void) {
+    int failures = 0;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    FGFrames *f = makeFrames(device, 640, 360, MTLPixelFormatBGRA8Unorm);
+    if (f == nil) return 1;
+    int nonNil = 0;
+    for (int i = 0; i < kSlots; i++) if (f->slotTex[i] != nil) nonNil++;
+    printf("initial slots: %d (expect %d), bwd nil: %d, spareChoice nil: %d\n",
+           nonNil, kInitialSlots, f.bwd == nil && f.bwdSmooth == nil && f.lastBwd == nil, f.spareChoice == nil);
+    if (nonNil != kInitialSlots || f.allocatedSlots != kInitialSlots || f.bwd != nil || f.bwdSmooth != nil || f.spareChoice != nil) failures++;
+    int s[6];
+    for (int i = 0; i < kInitialSlots; i++) s[i] = takeSlot(f, 0, 1.0);
+    if (f.allocatedSlots != kInitialSlots) failures++;
+    // Release one slot and re-take: must reuse without allocating a 5th slot.
+    atomic_store(&f->slotBusy[s[1]], false);
+    int reused = takeSlot(f, 0, 1.5);
+    if (reused != s[1] || f.allocatedSlots != kInitialSlots) failures++;
+    // All 4 busy -> 5th take grows lazily to 5.
+    s[4] = takeSlot(f, 1, 2.0);
+    if (s[4] != kInitialSlots || f.allocatedSlots != kInitialSlots + 1 || f->slotTex[kInitialSlots] == nil) failures++;
+    // Release high slot and trim before 5 s (must keep) then after 5 s (must free).
+    atomic_store(&f->slotBusy[s[4]], false);
+    trimSlots(f, 5.0);
+    if (f->slotTex[kInitialSlots] == nil) failures++;
+    trimSlots(f, 8.0);
+    if (f->slotTex[kInitialSlots] != nil || f.allocatedSlots != kInitialSlots) failures++;
+    printf("lazy grow & trim: grew to %d, trimmed back to %d\n", kInitialSlots + 1, f.allocatedSlots);
+    printf("%s\n", failures == 0 ? "PASS" : "FAIL");
+    return failures;
 }
 
 
@@ -2092,8 +2780,8 @@ static int takeSlot(FGFrames *f, int keep) {
 // out; motion jerked, more so the bigger the picture). The copy is on a queue of ours that never waits for the game.
 // A made frame that would come late is left out: right behind it comes a game frame, and two pictures in one refresh
 // would drop one.
-static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot, CFTimeInterval target, BOOL made,
-                     CFTimeInterval content) {
+static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot, id<MTLTexture> tex,
+                     CFTimeInterval target, BOOL made, CFTimeInterval content, uint32_t govEpoch) {
     static FGTimer *timer;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ timer = [[FGTimer alloc] initWithName:@"Alloy frame generation: readying frames"]; });
@@ -2102,23 +2790,29 @@ static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot,
     CFTimeInterval ready = atomic_load(&copyMicros) / 1e6 + 0.0015;
     void (^lost)(_Atomic unsigned long long *) = ^(_Atomic unsigned long long *why) {
         atomic_store(&f->slotBusy[slot], false);
-        if (made) { atomic_fetch_add(why, 1); fgGovernorMade(&state->governor, NO); }
+        if (made) { atomic_fetch_add(why, 1); fgGovernorMadeEpoch(&state->governor, govEpoch, NO); }
     };
     [timer at:(target > 0 ? target - lead - ready : 0) run:^{
         CAMetalLayer *own = state.ownLayer;
         CFTimeInterval asked = CACurrentMediaTime();
+        long long contentMicros = (long long)(content * 1e6);
+        // Never block the timer thread on nextDrawable or waste a GPU copy for a made frame that is already late
+        // or superseded by a newer game frame.
+        if (made) {
+            if (atomic_load(&state->lastRealContentMicros) >= contentMicros) { lost(&stats.lostOutOfOrder); return; }
+            if (target > 0 && asked > target - lead + 0.25 * refresh) { lost(&stats.lostAfterWaiting); return; }
+        }
         id<CAMetalDrawable> drawable = own != nil ? [own nextDrawable] : nil;
         CFTimeInterval got = CACurrentMediaTime();
         atomic_fetch_add(&stats.drawableWaitMicros, (unsigned long long)((got - asked) * 1e6));
         if (drawable == nil) { lost(&stats.lostNoDrawable); return; }
-        if (made && got > target - lead + 0.2 * refresh) { lost(&stats.lostAfterWaiting); return; }
+        if (made && target > 0 && got > target - lead + 0.25 * refresh) { lost(&stats.lostAfterWaiting); return; }
         id<MTLCommandBuffer> cb = [p.showQueue commandBuffer];
         cb.label = made ? @"Alloy frame generation: showing a made frame" : @"Alloy frame generation: showing a game frame";
-        encodeCopy(p, cb, f.slots[slot], drawable.texture);
-        countShown(drawable, made ? state : nil, got, content);
+        encodeCopy(p, cb, tex, drawable.texture);
+        countShown(drawable, made ? state : nil, govEpoch, got, content);
         // Never a picture older than one already sent: a made frame whose game frame after it has been presented
         // would take the motion back (pictures out of order: motion jumped back and forth).
-        long long contentMicros = (long long)(content * 1e6);
         BOOL (^check)(void) = ^BOOL {
             if (!made) {
                 atomic_store(&state->lastRealCallMicros, (long long)(CACurrentMediaTime() * 1e6));
@@ -2128,21 +2822,24 @@ static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot,
             }
             if (atomic_load(&state->lastRealContentMicros) < contentMicros) return YES;
             atomic_fetch_add(&stats.lostOutOfOrder, 1);
-            fgGovernorMade(&state->governor, NO);
+            fgGovernorMadeEpoch(&state->governor, govEpoch, NO);
             return NO;
         };
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             atomic_store(&f->slotBusy[slot], false);
             checkOurs(done, state);
             CFTimeInterval now = CACurrentMediaTime();
-            long long need = (long long)((now - got) * 1e6), was = atomic_load(&copyMicros);
-            atomic_store(&copyMicros, need > was ? need : was - (was - need) / 64);
+            long long need = (long long)((now - got) * 1e6);
+            os_unfair_lock_lock(&copyEstLock);
+            long long est = fgReadyUpdate(&copyEst, need);
+            os_unfair_lock_unlock(&copyEstLock);
+            atomic_store(&copyMicros, est);
             if (done.error != nil) return;
             // A present up to a third of a refresh after its time still lands on its refresh: `lead` has half a
             // refresh to spare.
             if (target <= 0) showAt(drawable, now, 0, check);
             else if (now < target - lead + 0.33 * refresh) showAt(drawable, MAX(target - lead, now), target, check);
-            else if (made) { atomic_fetch_add(&stats.lostAfterWaiting, 1); fgGovernorMade(&state->governor, NO); }
+            else if (made) { atomic_fetch_add(&stats.lostAfterWaiting, 1); fgGovernorMadeEpoch(&state->governor, govEpoch, NO); }
             else showAt(drawable, now, 0, check);
             long long late = (long long)((now - (target - lead)) * 1e6), worst = atomic_load(&stats.latestCopyMicros);
             if (target > 0) while (late > worst && !atomic_compare_exchange_weak(&stats.latestCopyMicros, &worst, late)) {}
@@ -2164,7 +2861,8 @@ static void showSlot(FGPipelines *p, FGLayerState *state, FGFrames *f, int slot,
 // each game frame shown as soon as the game's drawing is done, as without made frames, and the made frame after it,
 // predicted from this frame's motion: no waiting for the next frame, at the price of wrong guesses where motion turns.
 static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable> drawable, id<MTLEvent> event,
-                        uint64_t value, BOOL wanted, BOOL behind, CFTimeInterval half, CFTimeInterval content, int want) {
+                        uint64_t value, BOOL wanted, BOOL behind, CFTimeInterval half, CFTimeInterval content, int want,
+                        uint32_t govEpoch) {
     id<MTLCommandBuffer> (^buffer)(NSString *) = ^id<MTLCommandBuffer>(NSString *label) {
         id<MTLCommandBuffer> cb = [p.queue commandBuffer];
         cb.label = label;
@@ -2198,7 +2896,9 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
 
     // Every game frame goes into a texture of ours: shown from it once our layer is up, and the next frame's
     // "previous" either way.
-    int realSlot = takeSlot(f, 0);
+    trimSlots(f, content);
+    int realSlot = takeSlot(f, 0, content);
+    id<MTLTexture> realTex = realSlot >= 0 ? f->slotTex[realSlot] : nil;
     if (show && realSlot < 0) atomic_fetch_add(&stats.lostRealNoSlot, 1);
     CFTimeInterval showReal = 0;
     // The made frames of this game frame (one, or two when the game is held at a third of the display's rate).
@@ -2208,15 +2908,18 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
         if (show && realSlot >= 0) {
             id<MTLCommandBuffer> first = buffer(@"Alloy frame generation: game frame");
             id<MTLBlitCommandEncoder> blit = [first blitCommandEncoder];
-            [blit copyFromTexture:frame toTexture:f.slots[realSlot]];
+            [blit copyFromTexture:frame toTexture:realTex];
             [blit endEncoding];
             [first addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 (void)drawable;  // the game's drawable stays with us until our work has read it
                 CFTimeInterval now = CACurrentMediaTime();
-                long long need = (long long)((now - content) * 1e6), was = atomic_load(&state->readyRealMicros);
-                atomic_store(&state->readyRealMicros, need > was ? need : was - (was - need) / 64);
+                long long need = (long long)((now - content) * 1e6);
+                os_unfair_lock_lock(&state->estLock);
+                long long est = fgReadyUpdate(&state->readyRealEst, need);
+                os_unfair_lock_unlock(&state->estLock);
+                atomic_store(&state->readyRealMicros, est);
                 if (done.error != nil) { atomic_store(&f->slotBusy[realSlot], false); checkOurs(done, state); return; }
-                showSlot(p, state, f, realSlot, 0, NO, content);
+                showSlot(p, state, f, realSlot, realTex, 0, NO, content, govEpoch);
             }];
             [first commit];
         }
@@ -2233,8 +2936,13 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
     } else {
         // (Two made frames: the first comes two thirds of a game frame before its game frame, not half.)
         CFTimeInterval before = want == 2 ? half * 4.0 / 3.0 : half;
-        CFTimeInterval delay = atomic_load(&state->readyMicros) / 1e6 + copying + lead + before + refresh;
-        delay = MIN(MAX(delay, before + refresh), 0.3);
+        CFTimeInterval rawDelay = atomic_load(&state->readyMicros) / 1e6 + copying + lead + before + refresh;
+        rawDelay = MIN(MAX(rawDelay, before + refresh), 0.3);
+        // Step up immediately if GPU load rises, but ease down gently so showReal doesn't chatter across refresh boundaries.
+        CFTimeInterval delay = state.smoothDelay;
+        if (delay <= 0 || rawDelay > delay) delay = rawDelay;
+        else delay = MAX(rawDelay, delay - 0.25 * refresh);
+        state.smoothDelay = delay;
         CFTimeInterval lastShowReal = state.lastShowReal;
         showReal = onRefresh(content + delay);
         // A steady game keeps its beat: the same number of refreshes after the last game frame as the game took, while
@@ -2250,12 +2958,16 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
         state.lastShowReal = showReal;
         if (generate && grid > 0 && lastShowReal > 0) {
             // Each on the refresh nearest its share of the way that is neither game frame's nor the other's.
+            // Phase matches the actual display fraction between lastShowReal and showReal so 2:3 pulldown (e.g.
+            // 20-24 fps on 60 Hz) and beat snaps produce constant-velocity motion without micro-judder.
+            CFTimeInterval displaySpan = showReal - lastShowReal;
             for (int k = 0; k < want; k++) {
-                CFTimeInterval at = onRefresh(lastShowReal + (k + 1.0) / (want + 1.0) * (showReal - lastShowReal));
+                CFTimeInterval at = onRefresh(lastShowReal + (k + 1.0) / (want + 1.0) * displaySpan);
                 if (at < lastShowReal + 0.5 * refresh || at > showReal - 0.5 * refresh) continue;
                 if (m.n > 0 && at < m.show[m.n - 1] + 0.5 * refresh) continue;
                 m.show[m.n] = at;
-                m.phase[m.n++] = (float)MIN(MAX((at - delay - lastContent) / interval, want == 2 ? 0.1 : 0.2), want == 2 ? 0.9 : 0.8);
+                double rawPhase = displaySpan > 0.001 ? (at - lastShowReal) / displaySpan : 0.5;
+                m.phase[m.n++] = (float)MIN(MAX(rawPhase, want == 2 ? 0.1 : 0.2), want == 2 ? 0.9 : 0.8);
             }
         } else if (generate) {
             m.show[0] = showReal - half;
@@ -2266,13 +2978,13 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
     // A game frame that should have had a made frame and gets none (we are behind, or no refresh is free for it)
     // counts as one lost: left uncounted, a game too heavy for made frames kept a third of them, unevenly.
     // (Not a frame deliberately left out after a long gap: a loading screen at 5 fps read as "0% reached the screen".)
-    if (wanted && show && f.hasHistory && m.n == 0 && lastContent > 0 && content - lastContent < 0.2) fgGovernorMade(&state->governor, NO);
+    if (wanted && show && f.hasHistory && m.n == 0 && lastContent > 0 && content - lastContent < 0.2) fgGovernorMadeEpoch(&state->governor, govEpoch, NO);
     // Made frames only while a picture texture is left over for the next game frame.
     int planned = m.n;
     m.n = 0;
     for (int k = 0; k < planned; k++) {
-        int slot = takeSlot(f, 1);
-        if (slot < 0) { atomic_fetch_add(&stats.lostNoDrawable, 1); fgGovernorMade(&state->governor, NO); continue; }
+        int slot = takeSlot(f, 1, content);
+        if (slot < 0) { atomic_fetch_add(&stats.lostNoDrawable, 1); fgGovernorMadeEpoch(&state->governor, govEpoch, NO); continue; }
         m.slot[m.n] = slot;
         m.show[m.n] = m.show[k];
         m.phase[m.n] = m.phase[k];
@@ -2288,13 +3000,15 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
     if (generate) {
         [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
         encodeMiddle(p, enc, f);
+        [enc memoryBarrierWithScope:MTLBarrierScopeTextures];
+        encodePin(p, enc, f, frame);
     }
     [enc endEncoding];
     if (generate) {
         // Drawn now, while f.history is still the frame before this one.
         for (int k = 0; k < m.n; k++) {
-            encodeSynth(p, ours, f, frame, f.slots[m.slot[k]], m.phase[k], k > 0);
-            if (greenMarks) encodeDebugMark(ours, f.slots[m.slot[k]]);
+            encodeSynth(p, ours, f, frame, f->slotTex[m.slot[k]], m.phase[k]);
+            if (greenMarks) encodeDebugMark(ours, f->slotTex[m.slot[k]]);
         }
         encodeDebugDump(ours, @[ f.history, frame, f.choice, f.fwd[0] ], @[ @"prev", @"cur", @"choice", @"fwd" ]);
         atomic_fetch_add(&stats.madeFrames, m.n);
@@ -2303,7 +3017,7 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
     // (Low delay has copied it already, in a buffer of its own, to show it at once.)
     if (realSlot >= 0 && !(lowDelay && show)) {
         id<MTLBlitCommandEncoder> blit = [ours blitCommandEncoder];
-        [blit copyFromTexture:frame toTexture:f.slots[realSlot]];
+        [blit copyFromTexture:frame toTexture:f->slotTex[realSlot]];
         [blit endEncoding];
     }
     // This frame's texture is the next frame's "previous"; the one before is free once it has been shown (whatever
@@ -2314,11 +3028,13 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
         if (!show) atomic_store(&f->slotBusy[realSlot], false);
     }
     f.historySlot = realSlot;
-    f.history = realSlot >= 0 ? f.slots[realSlot] : nil;
+    f.history = realSlot >= 0 ? f->slotTex[realSlot] : nil;
     f.hasHistory = realSlot >= 0;
     if (before >= 0 && before != realSlot) atomic_store(&f->slotKept[before], false);
     swapPyramids(f);
 
+    id<MTLTexture> madeTex0 = m.n > 0 ? f->slotTex[m.slot[0]] : nil;
+    id<MTLTexture> madeTex1 = m.n > 1 ? f->slotTex[m.slot[1]] : nil;
     BOOL low = lowDelay;
     [ours addCompletedHandler:^(id<MTLCommandBuffer> done) {
         (void)drawable;  // the game's drawable stays with us until our work has read it
@@ -2335,21 +3051,25 @@ static void encodeFrame(FGPipelines *p, FGLayerState *state, id<CAMetalDrawable>
             shift = shown - showReal;
         }
         for (int k = 0; k < m.n; k++) {
-            if (ok) showSlot(p, state, f, m.slot[k], m.show[k] + shift, YES, m.content[k]);
+            if (ok) showSlot(p, state, f, m.slot[k], k == 0 ? madeTex0 : madeTex1, m.show[k] + shift, YES, m.content[k], govEpoch);
             else { atomic_store(&f->slotBusy[m.slot[k]], false); atomic_fetch_add(&stats.lostError, 1); }
         }
         if (!low && show && realSlot >= 0) {
-            if (ok) showSlot(p, state, f, realSlot, showReal, NO, content);
+            if (ok) showSlot(p, state, f, realSlot, realTex, showReal, NO, content, govEpoch);
             else atomic_store(&f->slotBusy[realSlot], false);
         }
         if (done.GPUEndTime > done.GPUStartTime) {
             atomic_fetch_add(&stats.gpuMicros, (unsigned long long)((done.GPUEndTime - done.GPUStartTime) * 1e6));
             atomic_fetch_add(&stats.gpuSamples, 1);
         }
-        // How long our work took to be ready after the game presented: what the delay is made of.
+        // How long our work took to be ready after the game presented: hitch-resilient p87 so isolated shader
+        // compiles or streaming hitches don't spike delay, exhaust slots, or trigger false governor pauses.
         CFTimeInterval now = CACurrentMediaTime();
-        long long need = (long long)((now - content) * 1e6), was = atomic_load(&state->readyMicros);
-        atomic_store(&state->readyMicros, need > was ? need : was - (was - need) / 64);
+        long long need = (long long)((now - content) * 1e6);
+        os_unfair_lock_lock(&state->estLock);
+        long long est = fgReadyUpdate(&state->readyEst, need);
+        os_unfair_lock_unlock(&state->estLock);
+        atomic_store(&state->readyMicros, est);
     }];
     [ours commit];
 }
@@ -2374,11 +3094,12 @@ static void handleFrame(FGPipelines *p, FGLayerState *state, CAMetalLayer *layer
     half = MIN(MAX(half, refreshInterval * 0.9), 0.1);
     CFTimeInterval content = CACurrentMediaTime();
     int want = state.triple ? 2 : 1;
+    uint32_t govEpoch = atomic_load(&state->governor.epoch);
     atomic_fetch_add(&state->queued, 1);
     dispatch_async(presenterQueue(), ^{
         @autoreleasepool {
             BOOL behind = atomic_fetch_sub(&state->queued, 1) > 1;
-            encodeFrame(p, state, drawable, event, value, wanted, behind, half, content, want);
+            encodeFrame(p, state, drawable, event, value, wanted, behind, half, content, want, govEpoch);
         }
     });
 }
@@ -2448,7 +3169,7 @@ static void presentBody(Originals *o, id cb, id drawableObj, int mode, CFTimeInt
         checkGames(done);
         maxInto(&stats.gameGPUMicros, (long long)((CACurrentMediaTime() - called) * 1e6));
     }];
-    if (state.ownLayer == nil || !state.ownAttached) countShown(drawable, nil, 0, 0);  // once ours is there, its frames are the ones seen
+    if (state.ownLayer == nil || !state.ownAttached) countShown(drawable, nil, 0, 0, 0);  // once ours is there, its frames are the ones seen
     passThrough(cb, drawableObj);
     maxInto(&stats.presentCallMicros, (long long)((CACurrentMediaTime() - called) * 1e6));
     handleFrame(p, state, layer, drawable, q.event, signal, mode, value);
@@ -2519,7 +3240,7 @@ static void drawablePresentBody(id drawableObj, int mode, CFTimeInterval value) 
         }
         else {
             // The game's frame to its own layer as the game asked; ours shows it again, with the made one.
-            if (state.ownLayer == nil || !state.ownAttached) countShown(drawable, nil, 0, 0);
+            if (state.ownLayer == nil || !state.ownAttached) countShown(drawable, nil, 0, 0, 0);
             CFTimeInterval called = CACurrentMediaTime();
             passThrough();
             maxInto(&stats.presentCallMicros, (long long)((CACurrentMediaTime() - called) * 1e6));
